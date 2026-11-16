@@ -147,6 +147,8 @@ const openai = new OpenAIClient({
 
 ### 3. OpenAI Responses (`openai-responses`)
 
+`ResponsesClient` sends function tools with `strict: false` and preserves the supplied JSON Schema.
+
 ```ts
 import { ResponsesClient } from "@nia-teams/ai";
 

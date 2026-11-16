@@ -20,6 +20,45 @@ afterEach(() => {
     vi.unstubAllGlobals();
 });
 describe('ResponsesClient (/v1/responses)', () => {
+    it.each([false, true])('serializes function tools with strict false and preserves optional parameters (stream=%s)', async (stream) => {
+        let sent: Record<string, any> = {};
+        vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+            sent = JSON.parse(init.body as string);
+            const response = {
+                id: 'resp_tools', status: 'completed', output: [],
+                usage: { input_tokens: 1, output_tokens: 0 },
+            };
+            return stream
+                ? sseResponse([{ data: { type: 'response.completed', response } }])
+                : new Response(JSON.stringify(response), { headers: { 'Content-Type': 'application/json' } });
+        }));
+        const tools = [
+            {
+                name: 'echo', description: 'Echo text',
+                inputSchema: {
+                    type: 'object',
+                    properties: { text: { type: 'string' }, language: { type: 'string' } },
+                    required: ['text'], additionalProperties: false,
+                },
+            },
+            {
+                name: 'ping', description: 'Check availability',
+                inputSchema: { type: 'object', properties: {} },
+            },
+        ];
+        const originalTools = structuredClone(tools);
+        await new ResponsesClient({ apiKey: 'test', model: 'test-model', baseURL: 'https://api.example/v1' }).chat({
+            messages: canonicalFixture([{ role: 'user', content: 'Hello' }]),
+            tools,
+            ...(stream ? { onStreamDelta: () => { } } : {}),
+        });
+        expect(sent.tools).toEqual(originalTools.map((tool) => ({
+            type: 'function', name: tool.name, description: tool.description,
+            parameters: tool.inputSchema, strict: false,
+        })));
+        expect(sent.stream).toBe(stream ? true : undefined);
+        expect(tools).toEqual(originalTools);
+    });
     it.each([false, true])('keeps the session cache key across growing histories (stream=%s)', async (stream) => {
         const requests: Array<{
             headers: Headers;

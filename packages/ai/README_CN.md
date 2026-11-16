@@ -147,6 +147,8 @@ const openai = new OpenAIClient({
 
 ### 3. OpenAI Responses（`openai-responses`）
 
+`ResponsesClient` 为函数工具发送 `strict: false`，并保留传入的 JSON Schema。
+
 ```ts
 import { ResponsesClient } from "@nia-teams/ai";
 

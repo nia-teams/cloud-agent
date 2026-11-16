@@ -365,6 +365,7 @@ export class ResponsesClient implements ILLMClient {
             name: t.name,
             description: t.description,
             parameters: t.inputSchema as Record<string, unknown>,
+            strict: false,
         }));
         const thinkingEnabled = enableThinking !== false && this.supportsThinking && effort !== 'none';
         const reasoning = thinkingEnabled
