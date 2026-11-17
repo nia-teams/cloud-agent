@@ -473,7 +473,7 @@ export async function registerCron(host: AgentHost, mongoUri: string) {
 - **Default timings** (configurable on `AgentHostConfig`):
   - Session lease TTL: `60s` (`lockTtlMs`), renewed every `20s` (`lockRenewMs`) with holder-conditional CAS writes.
   - Stall detection: Renewal stops if no event fires within `90s` before turn start (`preTurnStallMs`) or `25min` within a turn (`inTurnStallMs`); after lease expiration, the recovery scanner (`scanIntervalMs = 60s`) reclaims the session.
-  - Per-call LLM timeouts: `20min` max call duration (`llmCallTimeoutMs`) and `5min` streaming idle timeout (`llmIdleTimeoutMs`, reset on non-empty deltas).
+  - Per-call LLM timeouts: `20min` max call duration (`llmCallTimeoutMs`) and `10min` streaming idle timeout (`llmIdleTimeoutMs`, reset on non-empty deltas); overridable per session on `AgentConfig`.
   - Shutdown drain timeout: `290s` (`drainTimeoutMs`).
 
 ---

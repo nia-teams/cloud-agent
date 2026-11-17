@@ -1,7 +1,7 @@
 import { OpenAIAdapter } from '../adapters/openai.js';
 import { _iterSSEMessages } from 'openai/streaming';
 import type { Dispatcher } from 'undici';
-import { createProxyDispatcher } from '../proxy-dispatcher.js';
+import { createProxyDispatcher, getDefaultHttpDispatcher } from '../proxy-dispatcher.js';
 import { repairToolInputJson } from './tool-input-repair.js';
 import { MalformedToolArgumentsError, OpenAICompatibleHttpError, OpenAIStreamProtocolError, UpstreamStreamError, parseUpstreamErrorBodyMetadata, parseUpstreamErrorMetadata, readBoundedErrorBody, sanitizeUpstreamErrorBody, type AnthropicBase64DocumentBlock, type AnthropicBase64ImageBlock, type OpenAIFileBlock, type OpenAIImageUrlBlock, type OpenAITextBlock, type UpstreamRequestMeta, } from './openai.js';
 import type { ILLMClient, LLMChatRequest, LLMChatResponse, LLMToolCall, StreamDelta, ChatDefaults, } from '../types.js';
@@ -293,7 +293,7 @@ export class ResponsesClient implements ILLMClient {
         this.providerName = options.providerName || 'responses';
         this.supportsThinking = options.supportsThinking ?? true;
         this.ownedProxyAgent = options.dispatcher ? undefined : createProxyDispatcher(options.httpProxy);
-        this.proxyAgent = options.dispatcher ?? this.ownedProxyAgent;
+        this.proxyAgent = options.dispatcher ?? this.ownedProxyAgent ?? getDefaultHttpDispatcher();
         this.extraHeaders = options.extraHeaders ?? {};
         this.defaults = options.defaults ?? {};
     }

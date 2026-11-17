@@ -96,6 +96,8 @@ console.log("\nStop reason:", response.stopReason, "Usage:", response.usage);
 
 Use `createClient({ protocol, ... })` or instantiate `AnthropicClient`, `OpenAIClient`, `ResponsesClient`, or `GeminiClient`. All clients accept explicit `apiKey`, `model`, and optional `baseURL`, `extraHeaders`, `defaults` (`ChatDefaults`), and `logger`.
 
+Default HTTP transport uses a `10min` headers timeout and `30min` body timeout (override via `dispatcher` or `createHttpDispatcher(proxyUrl?)`).
+
 ### 1. Anthropic Messages (`anthropic`)
 
 ```ts
@@ -331,7 +333,7 @@ console.log(res.answers.requiresHumanApproval); // true
 
 | Subpath | Exports | Loads Provider SDKs |
 | --- | --- | --- |
-| `@nia-teams/ai` | `createClient`, protocol clients, `withFallback`, `generateImage`, `createDecisionClient`, `repairToolInputJson`, `createProxyDispatcher` | Yes (`@anthropic-ai/sdk`, `openai`, `undici`) |
+| `@nia-teams/ai` | `createClient`, protocol clients, `withFallback`, `generateImage`, `createDecisionClient`, `repairToolInputJson`, `createProxyDispatcher`, `createHttpDispatcher`, `getDefaultHttpDispatcher` | Yes (`@anthropic-ai/sdk`, `openai`, `undici`) |
 | `@nia-teams/ai/protocol` | `AgentMessage` union, `ILLMClient`, `LLMChatRequest`, `LLMChatResponse`, `MalformedToolArgumentsError`, `renderAiPostContext` | **No** |
 | `@nia-teams/ai/adapters` | Wire formatters `AnthropicAdapter`, `OpenAIAdapter`, `GeminiAdapter`, `mergeSystemInjectionsIntoFollowingMessage` | **No** |
 

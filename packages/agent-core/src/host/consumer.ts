@@ -164,8 +164,8 @@ export function createConsumer(opts: ConsumerOpts): Consumer {
                 largeToolResult: agentCfg.largeToolResult,
             }),
             maxLoopIterations: timings.maxLoopIterations,
-            llmCallTimeoutMs: timings.llmCallTimeoutMs,
-            llmIdleTimeoutMs: timings.llmIdleTimeoutMs,
+            llmCallTimeoutMs: agentCfg.llmCallTimeoutMs ?? timings.llmCallTimeoutMs,
+            llmIdleTimeoutMs: agentCfg.llmIdleTimeoutMs ?? timings.llmIdleTimeoutMs,
             logger,
             isDraining: () => draining,
             ...(agentCfg.formatMessagesForLLM

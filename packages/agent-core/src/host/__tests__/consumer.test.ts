@@ -1,12 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createDocStoreSubagentStore } from '../subagent-store.js';
 import { createConsumer } from '../consumer.js';
 import { acquireLock, renewLock } from '../lock.js';
 import { createConversationStore } from '../conversation-store.js';
 import { enqueueInput } from '../pending-inputs.js';
-import { COL_SESSIONS, COL_EVENTS } from '../schema.js';
+import { COL_SESSIONS, COL_EVENTS, COL_SUBAGENT_RUNS } from '../schema.js';
 import { INTERNAL_TIMINGS } from '../types.js';
 import { createMemoryDocStore, createMemoryPubSub, createMockLogger, type MockMemoryDocStore, type MockPubSub, type MockLogger, } from './fixtures.js';
 import { MockLLMClient } from '../../__tests__/fixtures.js';
+import type { AssistantMessage } from '../../types.js';
 import type { AgentHostConfig } from '../types.js';
 describe('host/consumer', () => {
     let store: MockMemoryDocStore;
@@ -39,6 +41,123 @@ describe('host/consumer', () => {
             consumerId: 'h-test',
         });
     }
+    it('defaults to a ten-minute LLM idle timeout', () => {
+        expect(INTERNAL_TIMINGS.llmIdleTimeoutMs).toBe(600_000);
+        expect(INTERNAL_TIMINGS.llmCallTimeoutMs).toBe(1_200_000);
+    });
+    it.each([undefined, { llmCallTimeoutMs: 80_000, llmIdleTimeoutMs: 40_000 }, { llmCallTimeoutMs: 0, llmIdleTimeoutMs: 0 }])('inherits resolved timeout overrides in the built-in subagent: %j', async (overrides) => {
+        const parent = new MockLLMClient([
+            { toolCalls: [{ id: 'child-call', name: 'subagent', arguments: JSON.stringify({ task: 'test', mode: 'explore' }) }] },
+            { content: 'done' },
+        ]);
+        const child = new MockLLMClient([{ content: 'child done' }]);
+        const timings = { ...INTERNAL_TIMINGS, llmCallTimeoutMs: 90_000, llmIdleTimeoutMs: 50_000 };
+        const consumer = createConsumer({
+            config: {
+                docStore: store, pubSub, logger,
+                resolveAgentConfig: async () => ({
+                    client: parent, systemPrompt: '', tools: [], ...overrides,
+                    subagentProfiles: [{ name: 'explore', description: 'Test', rolePrompt: '', tools: [], client: child }],
+                }),
+            },
+            timings, consumerId: 'timeout-test', subagentStore: createDocStoreSubagentStore(store),
+        });
+        await enqueueInput(store, { sessionId: sid, content: 'go', userId: 'u' });
+        await consumer.processSession(sid);
+        expect(parent.calls).toHaveLength(2);
+        expect(child.calls).toHaveLength(1);
+        const starts = logger.records.filter(record => record.args[1] === 'LLM call start');
+        expect(starts).toHaveLength(3);
+        for (const start of starts) {
+            expect(start.args[0]).toMatchObject({
+                timeoutMs: overrides?.llmCallTimeoutMs ?? timings.llmCallTimeoutMs,
+                idleTimeoutMs: overrides?.llmIdleTimeoutMs ?? timings.llmIdleTimeoutMs,
+            });
+        }
+    });
+    it.each([
+        { path: 'fresh', kind: 'idle' },
+        { path: 'fresh', kind: 'max_duration' },
+        { path: 'recovery', kind: 'idle' },
+        { path: 'recovery', kind: 'max_duration' },
+        { path: 'explicit-resume', kind: 'idle' },
+        { path: 'explicit-resume', kind: 'max_duration' },
+    ] as const)('enforces the resolved child $kind deadline on $path', async ({ path, kind }) => {
+        vi.useFakeTimers();
+        try {
+            const overrides = kind === 'idle'
+                ? { llmCallTimeoutMs: 100, llmIdleTimeoutMs: 40 }
+                : { llmCallTimeoutMs: 40, llmIdleTimeoutMs: 100 };
+            const toolCall = {
+                id: 'child-deadline', name: 'subagent',
+                arguments: JSON.stringify({ task: 'test', mode: 'explore', ...(path === 'explicit-resume' ? { resume: 'previous-child' } : {}) }),
+            };
+            const parent = new MockLLMClient([
+                ...(path === 'recovery' ? [] : [{ toolCalls: [toolCall] }]),
+                { content: 'parent finished' },
+            ]);
+            const child = new MockLLMClient([]);
+            let started!: () => void;
+            const ready = new Promise<void>(resolve => { started = resolve; });
+            child.chat = async request => {
+                child.calls.push(request);
+                started();
+                // Deliberately ignore cancellation; the real child runtime must settle the call.
+                return await new Promise<never>(() => {});
+            };
+            const subagentStore = createDocStoreSubagentStore(store);
+            await enqueueInput(store, { sessionId: sid, content: 'go', userId: 'u' });
+            if (path !== 'fresh') {
+                const snapshot: AssistantMessage = { type: 'assistant', content: null, toolCalls: [toolCall], timestamp: new Date() };
+                const run = await subagentStore.insertRun({
+                    sessionId: sid, parentTurnId: 'previous-turn',
+                    toolCallId: path === 'recovery' ? toolCall.id : 'previous-child',
+                    parentAssistantSnapshot: snapshot, profileName: 'explore', task: 'test',
+                    initialMessages: [{ type: 'event', eventType: 'message', content: 'test', timestamp: new Date() }],
+                });
+                if (path === 'explicit-resume') {
+                    await subagentStore.finalize({ subagentId: run.subagentId, sessionId: sid, status: 'complete' });
+                }
+            }
+            const consumer = createConsumer({
+                config: {
+                    docStore: store, pubSub, logger,
+                    resolveAgentConfig: async () => ({
+                        client: parent, systemPrompt: '', tools: [], ...overrides,
+                        subagentProfiles: [{ name: 'explore', description: 'Test', rolePrompt: '', tools: [], client: child }],
+                    }),
+                },
+                timings: { ...INTERNAL_TIMINGS, llmCallTimeoutMs: 900, llmIdleTimeoutMs: 500 },
+                consumerId: 'child-deadline-test', subagentStore,
+            });
+            const running = consumer.processSession(sid);
+            await ready;
+            const childSignal = child.calls[0].signal!;
+            await vi.advanceTimersByTimeAsync(39);
+            expect(childSignal.aborted).toBe(false);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(childSignal.aborted).toBe(true);
+            expect(childSignal.reason).toBeInstanceOf(DOMException);
+            expect(childSignal.reason.name).toBe('TimeoutError');
+            await running;
+            expect(child.calls).toHaveLength(1);
+            expect(parent.calls).toHaveLength(path === 'recovery' ? 1 : 2);
+            expect(parent.calls.at(-1)?.signal?.aborted).toBe(false);
+            expect(store.inspect(COL_SESSIONS, sid)).toHaveProperty('messages', expect.arrayContaining([expect.objectContaining({ type: 'assistant', content: 'parent finished' })]));
+            expect(logger.records.filter(record => record.args[1] === 'LLM call failed').map(record => record.args[0]))
+                .toEqual([expect.objectContaining({ llmCallDurationMs: 40, isTimeout: true, timeoutKind: kind })]);
+            const runs = store.dump(COL_SUBAGENT_RUNS);
+            expect(runs).toHaveLength(path === 'explicit-resume' ? 2 : 1);
+            expect(runs.find(run => run.toolCallId === toolCall.id)).toMatchObject({ status: 'error' });
+            expect(store.inspect(COL_SESSIONS, sid)).not.toHaveProperty('activeSubagentTurn');
+            if (path === 'recovery') {
+                expect(logger.records.some(record => record.args[1] === 'subagent recovery · replaying parent assistant snapshot')).toBe(true);
+                expect(parent.calls).toHaveLength(1);
+            }
+            expect(vi.getTimerCount()).toBe(0);
+        }
+        finally { vi.useRealTimers(); }
+    });
     it('repairs an orphan batch without deleting later user or host input', async () => {
         const later = { type: 'event', eventType: 'user_message', content: 'Keep this new request', timestamp: new Date() };
         const injection = { type: 'system_injection', kind: 'reminder', content: 'Keep host context', timestamp: new Date() };

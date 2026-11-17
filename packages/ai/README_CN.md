@@ -96,6 +96,8 @@ console.log("\nStop reason:", response.stopReason, "Usage:", response.usage);
 
 可通过 `createClient({ protocol, ... })` 创建客户端，或实例化 `AnthropicClient`、`OpenAIClient`、`ResponsesClient`、`GeminiClient`。所有客户端接收显式 `apiKey`、`model`，以及可选的 `baseURL`、`extraHeaders`、`defaults`（`ChatDefaults`）与 `logger`。
 
+默认 HTTP 传输使用 `10min` 响应头超时与 `30min` 响应体超时（可通过 `dispatcher` 或 `createHttpDispatcher(proxyUrl?)` 覆盖）。
+
 ### 1. Anthropic Messages（`anthropic`）
 
 ```ts
@@ -331,7 +333,7 @@ console.log(res.answers.requiresHumanApproval); // true
 
 | 子路径 | 导出内容 | 加载上游 SDK |
 | --- | --- | --- |
-| `@nia-teams/ai` | `createClient`、四个协议客户端、`withFallback`、`generateImage`、`createDecisionClient`、`repairToolInputJson`、`createProxyDispatcher` | 是（`@anthropic-ai/sdk`、`openai`、`undici`） |
+| `@nia-teams/ai` | `createClient`、四个协议客户端、`withFallback`、`generateImage`、`createDecisionClient`、`repairToolInputJson`、`createProxyDispatcher`、`createHttpDispatcher`、`getDefaultHttpDispatcher` | 是（`@anthropic-ai/sdk`、`openai`、`undici`） |
 | `@nia-teams/ai/protocol` | `AgentMessage` 联合类型、`ILLMClient`、`LLMChatRequest`、`LLMChatResponse`、`MalformedToolArgumentsError`、`renderAiPostContext` | **否** |
 | `@nia-teams/ai/adapters` | 报文转换器 `AnthropicAdapter`、`OpenAIAdapter`、`GeminiAdapter`、`mergeSystemInjectionsIntoFollowingMessage` | **否** |
 

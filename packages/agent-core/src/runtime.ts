@@ -7,7 +7,7 @@ import { type AgentEvent, type AgentHooks, type AgentRuntimeConfig, type ExitKin
 import { createSubagentTool, isSubagentHandoffSignal, } from './tools/builtin/subagent.js';
 export const DEFAULT_MAX_LOOP_ITERATIONS = 200;
 const DEFAULT_LLM_CALL_TIMEOUT_MS = 20 * 60 * 1000;
-const DEFAULT_LLM_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
+const DEFAULT_LLM_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 function toToolDef(t: Tool): ToolDefinition {
     return {
         name: t.name,

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Dispatcher } from 'undici';
+import { getDefaultHttpDispatcher } from '../proxy-dispatcher.js';
 import { GeminiAdapter } from '../adapters/gemini.js';
 import type { ILLMClient, LLMChatRequest, LLMChatResponse, LLMToolCall, StreamDelta, ChatDefaults, } from '../types.js';
 import { scopeLogger, type Logger } from '../logger.js';
@@ -79,7 +80,7 @@ export class GeminiClient implements ILLMClient {
     }
     constructor(options: GeminiClientOptions) {
         this.extraHeaders = options.extraHeaders ?? {};
-        this.dispatcher = options.dispatcher;
+        this.dispatcher = options.dispatcher ?? getDefaultHttpDispatcher();
         this.log = scopeLogger(options.logger, 'gemini-client');
         this.apiKey = options.apiKey;
         this.authHeader = options.authHeader ?? 'x-goog-api-key';
@@ -313,6 +314,9 @@ export class GeminiClient implements ILLMClient {
                 }
                 : undefined,
         };
+    }
+    async close(): Promise<void> {
+        // The dispatcher is shared or caller-owned.
     }
     getProviderName(): string {
         return 'gemini';

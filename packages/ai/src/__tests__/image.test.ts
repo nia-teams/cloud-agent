@@ -1,6 +1,7 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
+import { getDefaultHttpDispatcher } from '../proxy-dispatcher.js';
 import { generateImage } from '../image.js';
 let server: Server | undefined;
 async function serve(reply: (body: string, url: string, headers: import('node:http').IncomingHttpHeaders) => unknown): Promise<string> {
@@ -15,14 +16,19 @@ async function serve(reply: (body: string, url: string, headers: import('node:ht
  const address = server.address(); if(!address || typeof address === 'string') throw new Error('Missing server port');
  return `http://127.0.0.1:${address.port}/v1`;
 }
-afterEach(async () => { if(server) { server.closeAllConnections(); await new Promise<void>(resolve => server!.close(() => resolve())); server = undefined; } });
+afterEach(async () => { vi.restoreAllMocks(); if(server) { server.closeAllConnections(); await new Promise<void>(resolve => server!.close(() => resolve())); server = undefined; } });
 it('generates images through the standard JSON endpoint and forwards headers', async () => {
  const baseURL = await serve((body, url, headers) => {
   expect(url).toBe('/v1/images/generations'); expect(JSON.parse(body)).toEqual({ model: 'image-model', prompt: 'draw' });
   expect(headers.authorization).toBe('Bearer key'); expect(headers['x-extra']).toBe('value');
   return { data: [{ b64_json: Buffer.from('image').toString('base64') }], usage: { input_tokens: 4, output_tokens: 5 }, output_format: 'jpeg' };
  });
+ const dispatcher = getDefaultHttpDispatcher();
+ const dispatch = vi.spyOn(dispatcher, 'dispatch');
+ const close = vi.spyOn(dispatcher, 'close');
  const result = await generateImage({ protocol: 'openai-images', model: 'image-model', apiKey: 'key', baseURL, prompt: 'draw', extraHeaders: { 'X-Extra': 'value' } });
+ expect(dispatch).toHaveBeenCalled();
+ expect(close).not.toHaveBeenCalled();
  expect(result).toMatchObject({ imageBuffer: Buffer.from('image'), mime: 'image/jpeg', upstreamRequestId: 'image-request', usage: { inputTokens: 4, outputTokens: 5 } });
 });
 it('edits using valid multipart form data with a reference image', async () => {

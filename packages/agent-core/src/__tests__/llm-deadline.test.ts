@@ -137,13 +137,13 @@ describe('per-call streaming idle deadline', () => {
         const call = pendingCall(undefined, undefined, { logger, ...config });
         return { ...call, logger };
     }
-    it.each(['thinking', 'text', 'tool_input_start', 'tool_input_delta'] as const)('keeps a healthy %s stream alive past the default 300s idle limit', async (type) => {
+    it.each(['thinking', 'text', 'tool_input_start', 'tool_input_delta'] as const)('keeps a healthy %s stream alive past the default 600s idle limit', async (type) => {
         const call = streamingCall();
         await call.ready;
         expect(call.logger.info).toHaveBeenCalledWith(expect.objectContaining({
-            timeoutMs: 1200000, idleTimeoutMs: 300000,
+            timeoutMs: 1200000, idleTimeoutMs: 600000,
         }), 'LLM call start');
-        for (let elapsed = 10000; elapsed <= 350000; elapsed += 10000) {
+        for (let elapsed = 10000; elapsed <= 650000; elapsed += 10000) {
             await vi.advanceTimersByTimeAsync(10000);
             call.request().onStreamDelta?.({ type, content: type === 'tool_input_start' ? '' : 'delta', toolCallId: 'c1', toolName: 'echo' });
             expect(call.request().signal?.aborted).toBe(false);
@@ -153,14 +153,14 @@ describe('per-call streaming idle deadline', () => {
         expect(call.usage.entries[0].exitKind).not.toBe('error');
         expect(vi.getTimerCount()).toBe(0);
     });
-    it('aborts at 420s after the last valid delta at 120s, ignoring empty and unknown deltas', async () => {
+    it('aborts at 720s after the last valid delta at 120s, ignoring empty and unknown deltas', async () => {
         const call = streamingCall();
         await call.ready;
         for (let elapsed = 10000; elapsed <= 120000; elapsed += 10000) {
             await vi.advanceTimersByTimeAsync(10000);
             call.request().onStreamDelta?.({ type: 'thinking', content: 'still thinking' });
         }
-        for (let elapsed = 135000; elapsed <= 405000; elapsed += 15000) {
+        for (let elapsed = 135000; elapsed <= 705000; elapsed += 15000) {
             await vi.advanceTimersByTimeAsync(15000);
             for (const delta of [
                 { type: 'text', content: '' },
@@ -182,7 +182,7 @@ describe('per-call streaming idle deadline', () => {
         expect(call.request().signal?.reason.name).toBe('TimeoutError');
         expect(call.request().signal?.reason.message).toContain('stream idle timeout');
         expect(call.logger.error).toHaveBeenCalledWith(expect.objectContaining({
-            llmCallDurationMs: 420000, isTimeout: true, timeoutKind: 'idle',
+            llmCallDurationMs: 720000, isTimeout: true, timeoutKind: 'idle',
         }), 'LLM call failed');
         call.request().onStreamDelta?.({ type: 'text', content: 'late' });
         expect(vi.getTimerCount()).toBe(0);
@@ -208,7 +208,7 @@ describe('per-call streaming idle deadline', () => {
     it('arms idle detection before the first delta or connection completes', async () => {
         const call = streamingCall();
         await call.ready;
-        await vi.advanceTimersByTimeAsync(299999);
+        await vi.advanceTimersByTimeAsync(599999);
         expect(call.request().signal?.aborted).toBe(false);
         await vi.advanceTimersByTimeAsync(1);
         await call.running;

@@ -473,7 +473,7 @@ export async function registerCron(host: AgentHost, mongoUri: string) {
 - **默认时间参数**（均可在 `AgentHostConfig` 中覆盖）：
   - 会话租约有效期：`60s`（`lockTtlMs`），每 `20s`（`lockRenewMs`）续期，写库带 `holder` 条件（CAS）。
   - 卡死检测：获锁后 `90s` 内无首事件（`preTurnStallMs`）或轮内静默超过 `25min`（`inTurnStallMs`）时停止续期；租约过期后由后台自愈扫描器（默认 `scanIntervalMs = 60s`）接管。
-  - 单次模型调用超时：总时长 `20min`（`llmCallTimeoutMs`），流式空闲超时 `5min`（`llmIdleTimeoutMs`，收到非空增量时重置）。
+  - 单次模型调用超时：总时长 `20min`（`llmCallTimeoutMs`），流式空闲超时 `10min`（`llmIdleTimeoutMs`，收到非空增量时重置），可在 `AgentConfig` 按会话覆盖。
   - 停机等待超时：`290s`（`drainTimeoutMs`）。
 
 ---

@@ -1,6 +1,6 @@
 import { fetch as undiciFetch, FormData as UndiciFormData, type Dispatcher } from 'undici';
 import { scopeLogger, type Logger } from './logger.js';
-import { createProxyDispatcher } from './proxy-dispatcher.js';
+import { createProxyDispatcher, getDefaultHttpDispatcher } from './proxy-dispatcher.js';
 const DEFAULT_TIMEOUT_MS = 300000;
 export type ImageMime = 'image/png' | 'image/jpeg' | 'image/webp';
 export type ImageAspectRatio = '1:1' | '3:4' | '4:3' | '9:16' | '16:9';
@@ -323,7 +323,7 @@ async function generateOpenAIImage(opts: GenerateImageOptions, apiModel: string)
 export async function generateImage(options: GenerateImageOptions): Promise<GenerateImageResult> {
     options.signal?.throwIfAborted();
     const owned = options.dispatcher ? undefined : createProxyDispatcher(options.proxyUrl);
-    const opts = { ...options, dispatcher: options.dispatcher ?? owned };
+    const opts = { ...options, dispatcher: options.dispatcher ?? owned ?? getDefaultHttpDispatcher() };
     try {
         switch (opts.protocol) {
             case 'openai-images': return await generateOpenAIImage(opts, opts.model);

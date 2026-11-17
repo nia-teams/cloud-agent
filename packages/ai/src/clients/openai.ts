@@ -6,7 +6,7 @@ import type { Fetch } from 'openai/core';
 import { _iterSSEMessages } from 'openai/streaming';
 import { ChatCompletionStream } from 'openai/lib/ChatCompletionStream';
 import type { Dispatcher } from 'undici';
-import { createProxyDispatcher } from '../proxy-dispatcher.js';
+import { createProxyDispatcher, getDefaultHttpDispatcher } from '../proxy-dispatcher.js';
 import { repairToolInputJson } from './tool-input-repair.js';
 import type { ILLMClient, LLMChatRequest, LLMChatResponse, LLMToolCall, StreamDelta, ChatDefaults, } from '../types.js';
 export interface UpstreamErrorMetadata {
@@ -312,7 +312,7 @@ export class OpenAIClient implements ILLMClient {
     private defaults: ChatDefaults;
     constructor(options: OpenAIClientOptions) {
         this.ownedProxyAgent = options.dispatcher ? undefined : createProxyDispatcher(options.httpProxy);
-        this.proxyAgent = options.dispatcher ?? this.ownedProxyAgent;
+        this.proxyAgent = options.dispatcher ?? this.ownedProxyAgent ?? getDefaultHttpDispatcher();
         this.includeUsageCost = options.includeUsageCost ?? false;
         this.extraHeaders = options.extraHeaders ?? {};
         this.defaults = options.defaults ?? {};

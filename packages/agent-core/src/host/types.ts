@@ -67,6 +67,8 @@ export interface OpenSnapshotStreamOptions {
     onClose?: () => Promise<void> | void;
 }
 export interface AgentConfig {
+    llmCallTimeoutMs?: number;
+    llmIdleTimeoutMs?: number;
     client: ILLMClient;
     systemPrompt: string;
     tools: Tool[];
@@ -122,7 +124,7 @@ export const INTERNAL_TIMINGS: InternalTimings = {
     drainTimeoutMs: 290000,
     maxLoopIterations: 200,
     llmCallTimeoutMs: 20 * 60000,
-    llmIdleTimeoutMs: 5 * 60000,
+    llmIdleTimeoutMs: 10 * 60000,
     preTurnStallMs: 90000,
     inTurnStallMs: 25 * 60000,
     channelPrefix: '',
