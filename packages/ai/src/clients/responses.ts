@@ -354,12 +354,19 @@ export class ResponsesClient implements ILLMClient {
         return response;
     }
     async chat(request: LLMChatRequest): Promise<LLMChatResponse> {
-        const providerMessages = new OpenAIAdapter('responses').fromStorage(request.messages, request.systemPrompt ?? '', this.model);
+        const providerMessages = new OpenAIAdapter('responses').fromStorage(request.messages, '', this.model);
         const { tools, systemPrompt, onStreamDelta, signal } = request;
         const enableThinking = request.enableThinking ?? this.defaults.enableThinking;
         const maxTokens = request.maxTokens ?? this.defaults.maxOutputTokens;
         const effort = request.effort ?? this.defaults.effort;
         const input = this.convertMessages(providerMessages as OpenAIMessage[]);
+        if (systemPrompt) {
+            input.unshift({
+                type: 'message',
+                role: 'developer',
+                content: [{ type: 'input_text', text: systemPrompt }],
+            });
+        }
         const responsesTools = tools?.map((t) => ({
             type: 'function' as const,
             name: t.name,
@@ -384,8 +391,6 @@ export class ResponsesClient implements ILLMClient {
         };
         if (this.promptCacheKey)
             body.prompt_cache_key = this.promptCacheKey;
-        if (systemPrompt)
-            body.instructions = systemPrompt;
         if (reasoning)
             body.reasoning = reasoning;
         if (responsesTools && responsesTools.length > 0) {

@@ -20,6 +20,44 @@ afterEach(() => {
     vi.unstubAllGlobals();
 });
 describe('ResponsesClient (/v1/responses)', () => {
+    describe.each([false, true])('system prompt serialization (stream=%s)', (stream) => {
+        it.each([
+            { label: 'non-empty', prompt: 'Instructions\nwith formatting', expectedText: 'Instructions\nwith formatting' },
+            { label: 'whitespace-only', prompt: ' \t\n', expectedText: ' \t\n' },
+            { label: 'empty', prompt: '', expectedText: undefined },
+            { label: 'omitted', prompt: undefined, expectedText: undefined },
+        ])('handles a $label prompt', async ({ prompt, expectedText }) => {
+            let sent: Record<string, unknown> = {};
+            vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+                sent = JSON.parse(init.body as string);
+                const response = { id: 'resp_prompt', status: 'completed', output: [] };
+                return stream
+                    ? sseResponse([{ data: { type: 'response.completed', response } }])
+                    : Response.json(response);
+            }));
+            const client = new ResponsesClient({ apiKey: 'test', model: 'test-model', baseURL: 'https://api.example/v1' });
+            const messages = canonicalFixture([
+                { role: 'user', content: 'First' },
+                { role: 'assistant', content: 'Previous answer' },
+                { role: 'user', content: 'Follow-up' },
+            ]);
+            await client.chat({
+                messages,
+                ...(prompt !== undefined ? { systemPrompt: prompt } : {}),
+                ...(stream ? { onStreamDelta: () => { } } : {}),
+            });
+            const prefix = expectedText === undefined ? [] : [
+                { type: 'message', role: 'developer', content: [{ type: 'input_text', text: expectedText }] },
+            ];
+            expect(sent).not.toHaveProperty('instructions');
+            expect(sent.input).toEqual([
+                ...prefix,
+                { type: 'message', role: 'user', content: 'First' },
+                { type: 'message', role: 'assistant', content: 'Previous answer' },
+                { type: 'message', role: 'user', content: 'Follow-up' },
+            ]);
+        });
+    });
     it.each([false, true])('serializes function tools with strict false and preserves optional parameters (stream=%s)', async (stream) => {
         let sent: Record<string, any> = {};
         vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
@@ -93,7 +131,11 @@ describe('ResponsesClient (/v1/responses)', () => {
         expect(requests.map(r => r.body.prompt_cache_key)).toEqual(['session-a', 'session-a', 'session-a', 'session-b']);
         expect(requests.map(r => r.headers.get('X-Session-ID'))).toEqual(['session-a', 'session-a', 'session-a', 'session-b']);
         expect(requests.map(r => r.headers.get('Session-Id'))).toEqual(['session-a', 'session-a', 'session-a', 'session-b']);
-        expect(requests[1]!.body.input.length).toBeGreaterThan(requests[0]!.body.input.length);
+        expect(requests[1]!.body.input).toEqual([
+            ...requests[0]!.body.input,
+            { type: 'message', role: 'assistant', content: 'OK' },
+            { type: 'message', role: 'user', content: 'Next' },
+        ]);
         expect(first.usage).toMatchObject({ promptTokens: 2048, cachedTokens: 1536 });
     });
     it.each([undefined, '   '])('omits an absent cache identity (%s)', async (promptCacheKey) => {
@@ -263,13 +305,17 @@ describe('ResponsesClient (/v1/responses)', () => {
         expect(requests[0]!.headers.get('X-Session-ID')).toBe('sess-123');
         expect(requests[0]!.body).toMatchObject({
             model: 'gemini-4-argon-high',
-            instructions: 'You are Ada.',
             max_output_tokens: 65536,
             store: false,
             include: ['reasoning.encrypted_content'],
             reasoning: { effort: 'low' },
             stream: true,
         });
+        const developerMessage = {
+            type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'You are Ada.' }],
+        };
+        expect(requests[0]!.body).not.toHaveProperty('instructions');
+        expect(requests[0]!.body.input).toEqual([developerMessage, { type: 'message', role: 'user', content: 'echo hello' }]);
         expect(requests[0]!.body.reasoning?.summary).toBeUndefined();
         expect(first.stopReason).toBe('tool_use');
         expect(first.reasoning).toBe('Let me run echo.');
@@ -304,7 +350,9 @@ describe('ResponsesClient (/v1/responses)', () => {
             onStreamDelta: () => { },
         });
         expect(second.content).toBe('Done!');
+        expect(requests[1]!.body).not.toHaveProperty('instructions');
         expect(requests[1]!.body.input).toEqual([
+            developerMessage,
             { type: 'message', role: 'user', content: 'echo hello' },
             signedReasoningItem,
             functionCallItem,
