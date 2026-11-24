@@ -1,8 +1,8 @@
 import { nanoid } from 'nanoid';
 import { createDefaultBuiltinPlugins } from '../builtins/index.js';
 import { AgentRuntime as TurnRuntime, assertExplicitToolList } from '../runtime.js';
-import { NOOP_LOGGER, type AgentEvent, type AgentHooks, type AgentMessage, type Logger, type RunOptions, } from '../types.js';
-import type { AgentHostConfig, DocStore, InternalTimings, PubSub, } from './types.js';
+import { NOOP_LOGGER, type AgentEvent, type AgentMessage, type ConversationStore, type RunOptions, } from '../types.js';
+import type { AgentConfig, AgentHostConfig, ExternalTurnConfig, HostTurnContext, InternalTimings, TurnConfig, } from './types.js';
 import { acquireLock, holderFilter, releaseLock, renewLock } from './lock.js';
 import { appendEvent, clearTurnEvents, getCurrentSeq, injectEventId, nextEventSeq, } from './events.js';
 import { createConversationStore } from './conversation-store.js';
@@ -18,6 +18,7 @@ export interface Consumer {
     processSession(sessionId: string, opts?: {
         sessionFilter?: Record<string, unknown>;
         wakeRequestId?: string;
+        force?: boolean;
     }): Promise<void>;
     requestPostReleaseWakeUp(sessionId: string): boolean;
     startDraining(): void;
@@ -28,16 +29,21 @@ export interface Consumer {
         abortedSessionIds: ReadonlyArray<string>;
     }>;
 }
+interface StallState {
+    lockAcquiredAt: number;
+    lastEventAt: number;
+    firstEventSeen: boolean;
+}
+function isExternalTurnConfig(cfg: TurnConfig): cfg is ExternalTurnConfig {
+    return 'mode' in cfg && cfg.mode === 'external';
+}
 export function createConsumer(opts: ConsumerOpts): Consumer {
     const { config, timings, consumerId, subagentStore } = opts;
     const { docStore, pubSub, logger = NOOP_LOGGER } = config;
     const active = new Map<string, AbortController>();
     const postReleaseWakeUps = new Set<string>();
-    const sessionStallStates = new Map<string, {
-        lockAcquiredAt: number;
-        lastEventAt: number;
-        firstEventSeen: boolean;
-    }>();
+    const postReleaseTriggers = new Map<string, Record<string, unknown> | undefined>();
+    const inputWakeListeners = new Map<string, () => void>();
     let draining = false;
     let drainResolve: (() => void) | null = null;
     function checkDrainComplete(): void {
@@ -82,79 +88,24 @@ export function createConsumer(opts: ConsumerOpts): Consumer {
             logger.warn({ err, sessionId, seq }, 'host.emitEvent · publish failed');
         }
     }
-    async function runOneTurn(sessionId: string, turnId: string, abortCtrl: AbortController): Promise<{
-        didWork: boolean;
-    }> {
-        if (!(await shouldRunTurn(docStore, sessionId))) {
-            return { didWork: false };
-        }
+    function notifyInputAvailable(sessionId: string): void {
         try {
-            const tailDoc = await docStore.findOne<{
-                messages?: AgentMessage[];
-            }>(COL_SESSIONS, { _id: sessionId }, { projection: { messages: 1 } as Record<string, 1> });
-            const msgs = tailDoc?.messages ?? [];
-            const slicePoint = findOrphanSlicePoint(msgs);
-            if (slicePoint >= 0) {
-                const repairedMessages = sanitizeOrphanToolCalls(msgs);
-                logger.info({
-                    sessionId,
-                    slicePoint,
-                    droppedCount: msgs.length - repairedMessages.length,
-                    totalMessages: msgs.length,
-                }, 'host.consumer · slicing forward orphan tool_use before turn');
-                const repairResult = await docStore.updateOne(COL_SESSIONS, holderFilter(sessionId, consumerId), { $set: { messages: repairedMessages, updatedAt: new Date() } });
-                if (repairResult.matchedCount === 0) {
-                    logger.warn({ sessionId, consumerId }, 'host.consumer · lock lost during orphan repair · aborting turn');
-                    abortCtrl.abort();
-                    return { didWork: false };
-                }
-                if (!(await shouldRunTurn(docStore, sessionId))) {
-                    return { didWork: false };
-                }
-            }
+            inputWakeListeners.get(sessionId)?.();
         }
         catch (err) {
-            logger.warn({ err, sessionId }, 'host.consumer · orphan sanitize failed · proceeding with raw history');
+            logger.warn({ err, sessionId }, 'host.consumer · input wake listener failed');
         }
-        let agentCfg: Awaited<ReturnType<typeof config.resolveAgentConfig>>;
-        try {
-            agentCfg = await config.resolveAgentConfig(sessionId);
-            assertExplicitToolList(agentCfg);
-        }
-        catch (err) {
-            logger.error({ err, sessionId }, 'host.consumer · resolveAgentConfig threw · releasing lock · no retry');
-            return { didWork: false };
-        }
-        const actualTurnId = turnId;
-        let lockLost = false;
-        const baseStore = createConversationStore({
-            store: docStore,
-            sessionId,
-            holder: consumerId,
-            renewTtlMs: timings.lockTtlMs,
-            getDraining: () => draining,
-            onLockLost: () => {
-                if (!lockLost) {
-                    lockLost = true;
-                    abortCtrl.abort();
-                    logger.warn({ sessionId, turnId: actualTurnId }, 'host.consumer · lock lost mid-turn · aborting');
-                }
-            },
-        });
-        const store: typeof baseStore = {
-            ...baseStore,
-            async persist(messages) {
-                await baseStore.persist(messages);
-                if (lockLost)
-                    return;
-                try {
-                    await clearTurnEvents(docStore, sessionId, actualTurnId);
-                }
-                catch (err) {
-                    logger.warn({ err, sessionId, turnId: actualTurnId }, 'host.persist · clearTurnEvents failed · turn-end sweep will recover');
-                }
-            },
-        };
+    }
+    async function runBuiltinTurn(opts: {
+        sessionId: string;
+        turnId: string;
+        store: ConversationStore;
+        agentCfg: AgentConfig;
+        signal: AbortSignal;
+        onEvent: (event: AgentEvent) => void;
+        childInflightEmits: Promise<void>[];
+    }): Promise<void> {
+        const { sessionId, turnId, store, agentCfg, signal, onEvent, childInflightEmits } = opts;
         const turnRuntime = new TurnRuntime({
             store,
             sessionId,
@@ -176,35 +127,7 @@ export function createConsumer(opts: ConsumerOpts): Consumer {
                 ? { prefetchHook: agentCfg.prefetchHook }
                 : {}),
         });
-        const inflightEmits: Promise<void>[] = [];
-        let emitChain: Promise<void> = Promise.resolve();
-        const onEvent = (ev: AgentEvent) => {
-            try {
-                const stall = sessionStallStates.get(sessionId);
-                if (stall) {
-                    stall.lastEventAt = Date.now();
-                    if (!stall.firstEventSeen)
-                        stall.firstEventSeen = true;
-                }
-                const payload = JSON.stringify(ev);
-                emitChain = emitChain
-                    .then(async () => {
-                    await emitEvent(sessionId, actualTurnId, payload);
-                    void Promise.resolve().then(() => config.onEvent?.({ sessionId, turnId: actualTurnId, event: ev })).catch((err) => {
-                        logger.warn({ err, sessionId, turnId: actualTurnId }, 'host.onEvent callback failed');
-                    });
-                })
-                    .catch((err) => {
-                    logger.warn({ err, sessionId, turnId: actualTurnId }, 'host event delivery failed');
-                });
-                inflightEmits.push(emitChain);
-            }
-            catch (err) {
-                logger.warn({ err, sessionId, turnId: actualTurnId }, 'host.onEvent · serialize failed');
-            }
-        };
         const childEmitChains = new Map<string, Promise<void>>();
-        const childInflightEmits: Promise<void>[] = [];
         const awaitChildEmitChain = async (toolCallId: string): Promise<void> => {
             await (childEmitChains.get(toolCallId) ?? Promise.resolve());
         };
@@ -292,7 +215,7 @@ export function createConsumer(opts: ConsumerOpts): Consumer {
                 };
             }
             else {
-                logger.warn({ sessionId, turnId: actualTurnId }, 'host.consumer · AgentConfig has subagentProfiles but SubagentStore is not wired · dropping subagent for this turn');
+                logger.warn({ sessionId, turnId }, 'host.consumer · AgentConfig has subagentProfiles but SubagentStore is not wired · dropping subagent for this turn');
             }
         }
         const runOpts: RunOptions = {
@@ -310,13 +233,145 @@ export function createConsumer(opts: ConsumerOpts): Consumer {
             ...(agentCfg.hooks ? { hooks: agentCfg.hooks } : {}),
             ...(subagentRunOpt ? { subagent: subagentRunOpt } : {}),
             onEvent,
-            abortSignal: abortCtrl.signal,
+            abortSignal: signal,
         };
+        await turnRuntime.run(runOpts);
+    }
+    async function runOneTurn(sessionId: string, turnId: string, abortCtrl: AbortController, stallState: StallState, opts: { force?: boolean }): Promise<{
+        didWork: boolean;
+    }> {
+        if (!opts.force && !(await shouldRunTurn(docStore, sessionId))) {
+            return { didWork: false };
+        }
         try {
-            await turnRuntime.run(runOpts);
+            const tailDoc = await docStore.findOne<{
+                messages?: AgentMessage[];
+            }>(COL_SESSIONS, { _id: sessionId }, { projection: { messages: 1 } as Record<string, 1> });
+            const msgs = tailDoc?.messages ?? [];
+            const slicePoint = findOrphanSlicePoint(msgs);
+            if (slicePoint >= 0) {
+                const repairedMessages = sanitizeOrphanToolCalls(msgs);
+                logger.info({
+                    sessionId,
+                    slicePoint,
+                    droppedCount: msgs.length - repairedMessages.length,
+                    totalMessages: msgs.length,
+                }, 'host.consumer · slicing forward orphan tool_use before turn');
+                const repairResult = await docStore.updateOne(COL_SESSIONS, holderFilter(sessionId, consumerId), { $set: { messages: repairedMessages, updatedAt: new Date() } });
+                if (repairResult.matchedCount === 0) {
+                    logger.warn({ sessionId, consumerId }, 'host.consumer · lock lost during orphan repair · aborting turn');
+                    abortCtrl.abort();
+                    return { didWork: false };
+                }
+                if (!opts.force && !(await shouldRunTurn(docStore, sessionId))) {
+                    return { didWork: false };
+                }
+            }
         }
         catch (err) {
-            logger.error({ err, sessionId, turnId: actualTurnId }, 'host.consumer · turn-runtime.run threw outside the turn error boundary');
+            logger.warn({ err, sessionId }, 'host.consumer · orphan sanitize failed · proceeding with raw history');
+        }
+        let turnCfg: TurnConfig;
+        try {
+            turnCfg = await config.resolveAgentConfig(sessionId);
+            if (!isExternalTurnConfig(turnCfg))
+                assertExplicitToolList(turnCfg);
+        }
+        catch (err) {
+            logger.error({ err, sessionId }, 'host.consumer · resolveAgentConfig threw · releasing lock · no retry');
+            return { didWork: false };
+        }
+        const actualTurnId = turnId;
+        let lockLost = false;
+        const baseStore = createConversationStore({
+            store: docStore,
+            sessionId,
+            holder: consumerId,
+            renewTtlMs: timings.lockTtlMs,
+            getDraining: () => draining,
+            onLockLost: () => {
+                if (!lockLost) {
+                    lockLost = true;
+                    abortCtrl.abort();
+                    logger.warn({ sessionId, turnId: actualTurnId }, 'host.consumer · lock lost mid-turn · aborting');
+                }
+            },
+        });
+        const store: typeof baseStore = {
+            ...baseStore,
+            async persist(messages) {
+                await baseStore.persist(messages);
+                if (lockLost)
+                    return;
+                try {
+                    await clearTurnEvents(docStore, sessionId, actualTurnId);
+                }
+                catch (err) {
+                    logger.warn({ err, sessionId, turnId: actualTurnId }, 'host.persist · clearTurnEvents failed · turn-end sweep will recover');
+                }
+            },
+        };
+        const heartbeat = () => {
+            stallState.lastEventAt = Date.now();
+            stallState.firstEventSeen = true;
+        };
+        const inflightEmits: Promise<void>[] = [];
+        let emitChain: Promise<void> = Promise.resolve();
+        const onEvent = (ev: AgentEvent) => {
+            try {
+                heartbeat();
+                const payload = JSON.stringify(ev);
+                emitChain = emitChain
+                    .then(async () => {
+                    await emitEvent(sessionId, actualTurnId, payload);
+                    void Promise.resolve().then(() => config.onEvent?.({ sessionId, turnId: actualTurnId, event: ev })).catch((err) => {
+                        logger.warn({ err, sessionId, turnId: actualTurnId }, 'host.onEvent callback failed');
+                    });
+                })
+                    .catch((err) => {
+                    logger.warn({ err, sessionId, turnId: actualTurnId }, 'host event delivery failed');
+                });
+                inflightEmits.push(emitChain);
+            }
+            catch (err) {
+                logger.warn({ err, sessionId, turnId: actualTurnId }, 'host.onEvent · serialize failed');
+            }
+        };
+        const childInflightEmits: Promise<void>[] = [];
+        let runErrorMessage = 'host.consumer · turn-runtime.run threw outside the turn error boundary';
+        try {
+            if (isExternalTurnConfig(turnCfg)) {
+                runErrorMessage = 'host.consumer · external turn threw';
+                const ctx: HostTurnContext = {
+                    sessionId,
+                    turnId: actualTurnId,
+                    holder: consumerId,
+                    signal: abortCtrl.signal,
+                    isDraining: () => draining,
+                    store: {
+                        ...store,
+                        fetchNew: () => abortCtrl.signal.aborted ? Promise.resolve([]) : store.fetchNew(),
+                    },
+                    onInputAvailable(listener) {
+                        const notify = () => listener();
+                        if (active.get(sessionId) === abortCtrl)
+                            inputWakeListeners.set(sessionId, notify);
+                        return () => {
+                            if (inputWakeListeners.get(sessionId) === notify)
+                                inputWakeListeners.delete(sessionId);
+                        };
+                    },
+                    emit: onEvent,
+                    heartbeat,
+                };
+                await turnCfg.run(ctx);
+            }
+            else {
+                await runBuiltinTurn({ sessionId, turnId, store, agentCfg: turnCfg, signal: abortCtrl.signal, onEvent, childInflightEmits });
+            }
+        }
+        catch (err) {
+            logger.error({ err, sessionId, turnId: actualTurnId }, runErrorMessage);
         }
         finally {
             if (inflightEmits.length > 0) {
@@ -424,8 +479,16 @@ export function createConsumer(opts: ConsumerOpts): Consumer {
     async function processSession(sessionId: string, opts: {
         sessionFilter?: Record<string, unknown>;
         wakeRequestId?: string;
+        force?: boolean;
     } = {}): Promise<void> {
         if (active.has(sessionId)) {
+            if (!draining) {
+                if (opts.wakeRequestId)
+                    postReleaseWakeUps.add(sessionId);
+                else if (opts.force)
+                    postReleaseTriggers.set(sessionId, opts.sessionFilter);
+                notifyInputAvailable(sessionId);
+            }
             logger.info({ consumerId, sessionId, reason: 'active-in-flight' }, 'host.process · silent return');
             return;
         }
@@ -433,7 +496,7 @@ export function createConsumer(opts: ConsumerOpts): Consumer {
             logger.info({ consumerId, sessionId, reason: 'draining' }, 'host.process · silent return');
             return;
         }
-        if (!(await shouldRunTurn(docStore, sessionId))) {
+        if (!opts.force && !(await shouldRunTurn(docStore, sessionId))) {
             await retireSettledWakeRequest(sessionId, opts);
             logger.info({ consumerId, sessionId, reason: 'settled' }, 'host.process · silent return');
             return;
@@ -488,7 +551,6 @@ export function createConsumer(opts: ConsumerOpts): Consumer {
             lastEventAt: Date.now(),
             firstEventSeen: false,
         };
-        sessionStallStates.set(sessionId, stallState);
         let renewAbort = false;
         const renewTimer = setInterval(() => {
             if (renewAbort)
@@ -535,7 +597,7 @@ export function createConsumer(opts: ConsumerOpts): Consumer {
             })();
         }, timings.lockRenewMs);
         try {
-            const { didWork: _didWork } = await runOneTurn(sessionId, turnId, abortCtrl);
+            const { didWork: _didWork } = await runOneTurn(sessionId, turnId, abortCtrl, stallState, { force: opts.force });
             if (!draining && !abortCtrl.signal.aborted) {
                 await releaseOwnedTurn(sessionId, turnId);
             }
@@ -551,9 +613,13 @@ export function createConsumer(opts: ConsumerOpts): Consumer {
         finally {
             clearInterval(renewTimer);
             active.delete(sessionId);
-            sessionStallStates.delete(sessionId);
+            inputWakeListeners.delete(sessionId);
             checkDrainComplete();
-            if (!draining && postReleaseWakeUps.delete(sessionId)) {
+            const hasWakeUp = postReleaseWakeUps.delete(sessionId);
+            const hasTrigger = postReleaseTriggers.has(sessionId);
+            const sessionFilter = postReleaseTriggers.get(sessionId);
+            postReleaseTriggers.delete(sessionId);
+            if (!draining && hasWakeUp) {
                 queueMicrotask(() => {
                     void (async () => {
                         const requested = await docStore.findOne<{
@@ -575,6 +641,13 @@ export function createConsumer(opts: ConsumerOpts): Consumer {
                     });
                 });
             }
+            else if (!draining && hasTrigger) {
+                queueMicrotask(() => {
+                    void processSession(sessionId, { sessionFilter, force: true }).catch((err) => {
+                        logger.warn({ err, sessionId }, 'host.consumer · post-release trigger failed');
+                    });
+                });
+            }
         }
     }
     return {
@@ -583,6 +656,7 @@ export function createConsumer(opts: ConsumerOpts): Consumer {
             if (draining || !active.has(sessionId))
                 return false;
             postReleaseWakeUps.add(sessionId);
+            notifyInputAvailable(sessionId);
             return true;
         },
         startDraining(): void {

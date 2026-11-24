@@ -12,6 +12,9 @@ import { openSnapshotStream } from './snapshot-stream.js';
 import type { SnapshotReply } from '../protocol/snapshot-stream.js';
 import { startCron as libStartCron, startScheduledTask as libStartScheduledTask } from './cron/index.js';
 import type { CronConfig, CronHandle, ScheduledTaskConfig } from './cron/types.js';
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 export function createAgentHost(config: AgentHostConfig): AgentHost {
     const timings: InternalTimings = INTERNAL_TIMINGS;
     const { docStore, pubSub, logger = NOOP_LOGGER } = config;
@@ -142,33 +145,40 @@ export function createAgentHost(config: AgentHostConfig): AgentHost {
             const sessionId = channel.slice(triggerPrefix.length);
             if (!sessionId)
                 return;
-            void (async () => {
-                let wakePayload: {
-                    sessionFilter?: Record<string, unknown>;
-                    wakeRequestId?: string;
-                } | undefined;
-                if (payload) {
-                    try {
-                        wakePayload = JSON.parse(payload) as {
-                            sessionFilter?: Record<string, unknown>;
-                            wakeRequestId?: string;
-                        };
-                    }
-                    catch (err) {
-                        logger.warn({ err, sessionId }, 'host.trigger · invalid guarded wake payload');
-                        return;
-                    }
+            let opts: Parameters<Consumer['processSession']>[1];
+            if (payload) {
+                let parsed: unknown;
+                try {
+                    parsed = JSON.parse(payload);
                 }
-                await consumer!.processSession(sessionId, wakePayload?.wakeRequestId
-                    ? {
-                        sessionFilter: {
-                            ...(wakePayload.sessionFilter ?? {}),
-                            runtimeWakeRequestId: wakePayload.wakeRequestId,
-                        },
-                        wakeRequestId: wakePayload.wakeRequestId,
-                    }
-                    : undefined);
-            })().catch((err) => {
+                catch (err) {
+                    logger.warn({ err, sessionId }, 'host.trigger · invalid guarded wake payload');
+                    return;
+                }
+                if (!isJsonObject(parsed)) {
+                    logger.warn({ sessionId, field: 'payload' }, 'host.trigger · invalid guarded wake payload');
+                    return;
+                }
+                const { sessionFilter, wakeRequestId, ephemeral } = parsed;
+                if (sessionFilter !== undefined && !isJsonObject(sessionFilter)) {
+                    logger.warn({ sessionId, field: 'sessionFilter' }, 'host.trigger · invalid guarded wake payload');
+                    return;
+                }
+                if (wakeRequestId !== undefined && (typeof wakeRequestId !== 'string' || wakeRequestId.length === 0)) {
+                    logger.warn({ sessionId, field: 'wakeRequestId' }, 'host.trigger · invalid guarded wake payload');
+                    return;
+                }
+                if (wakeRequestId !== undefined) {
+                    opts = {
+                        sessionFilter: { ...sessionFilter, runtimeWakeRequestId: wakeRequestId },
+                        wakeRequestId,
+                    };
+                }
+                else if (ephemeral === true) {
+                    opts = { sessionFilter, force: true };
+                }
+            }
+            void consumer.processSession(sessionId, opts).catch((err) => {
                 logger.warn({ err, sessionId }, 'host.trigger · processSession failed');
             });
         });
@@ -264,6 +274,13 @@ export function createAgentHost(config: AgentHostConfig): AgentHost {
         }
         return true;
     }
+    async function trigger(sessionId: string, opts?: { sessionFilter?: Record<string, unknown> }): Promise<void> {
+        await pubSub.publish(triggerChannel(timings.channelPrefix, sessionId), JSON.stringify({
+            ephemeral: true,
+            force: true,
+            ...(opts?.sessionFilter ? { sessionFilter: opts.sessionFilter } : {}),
+        }));
+    }
     async function open(reply: SnapshotReply, opts: OpenSnapshotStreamOptions): Promise<void> {
         return openSnapshotStream({ docStore, pubSub, timings, logger }, reply, opts);
     }
@@ -299,6 +316,7 @@ export function createAgentHost(config: AgentHostConfig): AgentHost {
         stop,
         injectMessage,
         wakeUp,
+        trigger,
         openSnapshotStream: open,
         replayEvents: replay,
         getCurrentSeq,

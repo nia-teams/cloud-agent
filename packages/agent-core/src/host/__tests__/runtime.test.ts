@@ -69,6 +69,42 @@ describe('host/runtime · wakeUp', () => {
         ]);
     });
 });
+describe('host/runtime · trigger payload validation', () => {
+    it('warns and ignores malformed payloads without dispatching to the consumer', async () => {
+        const docStore = createMemoryDocStore();
+        const pubSub = createMemoryPubSub();
+        const logger = createMockLogger();
+        const sessionId = 'sess-abc';
+        docStore.seed(COL_SESSIONS, { _id: sessionId, pendingInputs: [], messages: [] });
+        const findOne = vi.spyOn(docStore, 'findOne');
+        const updateOne = vi.spyOn(docStore, 'updateOne');
+        const resolveAgentConfig = vi.fn(() => ({ mode: 'external' as const, run: async () => {} }));
+        const host = createAgentHost({ docStore, pubSub, logger, resolveAgentConfig });
+        await host.start();
+        try {
+            const channel = triggerChannel(INTERNAL_TIMINGS.channelPrefix, sessionId);
+            const malformed = [
+                '{', 'null', '[]', '"payload"', '1', 'true',
+                ...[null, [], 'filter', 1, true].map(sessionFilter => JSON.stringify({ ephemeral: true, sessionFilter })),
+                ...[null, {}, [], '', 1, true].map(wakeRequestId => JSON.stringify({ ephemeral: true, wakeRequestId })),
+            ];
+            for (const payload of malformed)
+                await expect(pubSub.publish(channel, payload)).resolves.toBeUndefined();
+            expect(logger.records.filter(({ level, args }) => level === 'warn'
+                && args[1] === 'host.trigger · invalid guarded wake payload')).toHaveLength(malformed.length);
+            expect(findOne).not.toHaveBeenCalled();
+            expect(updateOne).not.toHaveBeenCalled();
+            expect(resolveAgentConfig).not.toHaveBeenCalled();
+
+            await pubSub.publish(channel, JSON.stringify({ ephemeral: 'true', force: true }));
+            await vi.waitFor(() => expect(logger.records.some(({ args }) =>
+                (args[0] as { reason?: string })?.reason === 'settled')).toBe(true));
+            expect(updateOne).not.toHaveBeenCalled();
+            expect(resolveAgentConfig).not.toHaveBeenCalled();
+        }
+        finally { await host.stop(); }
+    });
+});
 describe('host/runtime · getCurrentSeq', () => {
     let store: MockMemoryDocStore;
     let pubSub: MockPubSub;

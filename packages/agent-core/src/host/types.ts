@@ -1,5 +1,5 @@
 import type { SnapshotReply } from '../protocol/snapshot-stream.js';
-import type { AgentMessage, AgentEvent, Tool, AgentHooks, ILLMClient, Logger, SubagentProfile, UsageRecorder, } from '../types.js';
+import type { AgentMessage, AgentEvent, ConversationStore, Tool, AgentHooks, ILLMClient, Logger, SubagentProfile, UsageRecorder, } from '../types.js';
 import type { CronConfig, CronHandle, ScheduledTaskConfig, } from './cron/types.js';
 export interface DocStore {
     insertOne<T extends Record<string, unknown>>(collection: string, doc: T): Promise<void>;
@@ -86,7 +86,25 @@ export interface AgentConfig {
     subagentInputOverride?: NonNullable<import('../types.js').RunOptions['subagent']>['inputOverride'];
     subagentResultOverride?: NonNullable<import('../types.js').RunOptions['subagent']>['resultOverride'];
 }
-export type ResolveAgentConfig = (sessionId: string) => Promise<AgentConfig> | AgentConfig;
+export interface HostTurnContext {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly holder: string;
+    readonly signal: AbortSignal;
+    readonly isDraining: () => boolean;
+    readonly store: ConversationStore;
+    /** Replaces the current input notification listener for this turn. */
+    onInputAvailable(listener: () => void): () => void;
+    emit(event: AgentEvent): void;
+    /** Marks progress without emitting a stream event. */
+    heartbeat(): void;
+}
+export interface ExternalTurnConfig {
+    mode: 'external';
+    run: (ctx: HostTurnContext) => Promise<void>;
+}
+export type TurnConfig = AgentConfig | ExternalTurnConfig;
+export type ResolveAgentConfig = (sessionId: string) => Promise<TurnConfig> | TurnConfig;
 export interface AgentHostConfig {
     docStore: DocStore;
     pubSub: PubSub;
@@ -137,6 +155,15 @@ export interface AgentHost {
     wakeUp(sessionId: string, opts?: {
         sessionFilter?: Record<string, unknown>;
     }): Promise<boolean>;
+    /**
+     * Publishes an ephemeral, best-effort trigger: no DB writes by the publisher
+     * and no self-healing scan recovery. Triggers are discarded during shutdown
+     * draining. Multiple triggers during an active turn coalesce to the latest
+     * filter. Use `injectMessage` or `wakeUp` when durability is required.
+     */
+    trigger(sessionId: string, opts?: {
+        sessionFilter?: Record<string, unknown>;
+    }): Promise<void>;
     openSnapshotStream(reply: SnapshotReply, opts: OpenSnapshotStreamOptions): Promise<void>;
     replayEvents(sessionId: string, sinceEventId: number): Promise<string[]>;
     getCurrentSeq(sessionId: string): Promise<number>;
