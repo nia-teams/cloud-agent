@@ -24,7 +24,7 @@ When an agent runs across multiple service replicas, `AgentHost` handles three p
 
 For multimodal tool outputs, `@nia-teams/agent-core` and `@nia-teams/ai` separate media storage from model transport through `MediaStore` and `MediaRef`:
 
-- **Native tool media**: Tools store normalized image, audio, video, or PDF artifacts in [`MediaStore`](./packages/agent-core/README.md#native-tool-media), while conversation history keeps only lightweight `MediaRef` pointers. Before each request, the runtime resolves each reference according to the current model's `mediaInput` transport (`url` or `base64`) and byte budget, and the [protocol client](./packages/ai/README.md#native-tool-media) encodes it on the wire. This avoids bloating session storage with base64, avoids re-reading or re-transcoding source files on every turn, and supports switching between URL-oriented and base64-oriented models without changing tool code.
+- **Native tool media**: Tools store normalized image, audio, video, or PDF artifacts in [`MediaStore`](./packages/agent-core/README.md#native-tool-media), while conversation history keeps only lightweight `MediaRef` pointers. Before each request, the runtime resolves each reference according to the current model's `mediaInput` transport (`url` or `base64`) and byte budget, and the [protocol client](./packages/ai/README.md#native-tool-media) encodes it on the wire. This avoids bloating session storage with base64, avoids re-reading or re-transcoding source files on every turn, and supports switching between URL-oriented and base64-oriented models without changing tool code. `AgentHost` supports a shared media store with per-agent overrides, and tool media is preserved when users steer a running turn.
 
 ---
 

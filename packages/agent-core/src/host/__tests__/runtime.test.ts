@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createAgentHost } from '../runtime.js';
+import { InMemoryMediaStore } from '../../in-memory-store.js';
+import type { MediaInputConfig, MediaRef, Tool } from '../../types.js';
+import { MockLLMClient } from '../../__tests__/fixtures.js';
 import { broadcastChannel, triggerChannel, COL_SESSIONS } from '../schema.js';
 import { nextEventSeq } from '../events.js';
 import { INTERNAL_TIMINGS } from '../types.js';
@@ -441,6 +444,83 @@ describe('host/runtime · selfHealingScan · two orphan classes', () => {
         }
         finally {
             await rt.stop();
+        }
+    });
+});
+
+
+describe('host/runtime · built-in turn media', () => {
+    it.each([
+        { name: 'host default with static input', hostStore: true, override: false, dynamic: false },
+        { name: 'agent store overrides host default with dynamic input', hostStore: true, override: true, dynamic: true },
+        { name: 'agent store without host default', hostStore: false, override: true, dynamic: false },
+    ])('forwards $name, custom scope, and request byte budget', async ({ hostStore, override, dynamic }) => {
+        const sessionId = 'media-session';
+        const docStore = createMemoryDocStore();
+        const pubSub = createMemoryPubSub();
+        const defaultStore = new InMemoryMediaStore();
+        const agentStore = new InMemoryMediaStore();
+        const defaultPut = vi.spyOn(defaultStore, 'put');
+        const agentPut = vi.spyOn(agentStore, 'put');
+        let currentMediaInput: MediaInputConfig = { image: dynamic ? 'url' : 'base64' };
+        const inputCallback = vi.fn(() => currentMediaInput);
+        const publicUrl = 'https://media.example/image.png';
+        const tool: Tool = {
+            name: 'read', description: 'Read media', inputSchema: {},
+            async execute(_input, ctx) {
+                const media: MediaRef[] = [];
+                for (const text of ['first', 'other']) {
+                    const result = await ctx.storeMedia!({ type: 'image', mimeType: 'image/png', bytes: Buffer.from(text), publicUrl });
+                    if (!result.ok)
+                        return { content: result.error, isError: true };
+                    media.push(result.media);
+                }
+                if (dynamic)
+                    currentMediaInput = { image: 'base64' };
+                return { content: 'Read complete', media };
+            },
+        };
+        const client = new MockLLMClient([
+            { toolCalls: [{ id: 'read-call', name: 'read', arguments: '{}' }] },
+            { content: 'done' },
+        ]);
+        const released = vi.fn();
+        const host = createAgentHost({
+            docStore, pubSub, logger: createMockLogger(),
+            mediaStore: hostStore ? defaultStore : undefined,
+            resolveAgentConfig: () => ({
+                client, systemPrompt: '', tools: [tool],
+                mediaStore: override ? agentStore : undefined,
+                mediaInput: dynamic ? inputCallback : currentMediaInput,
+                mediaScope: { tenant: 'example', sessionId: 'ignored' },
+                maxRequestMediaBytes: 5,
+            }),
+            onTurnReleased: released,
+        });
+        await host.start();
+        try {
+            await host.injectMessage({ sessionId, content: 'read', userId: 'u', userName: 'User' });
+            await vi.waitFor(() => expect(released).toHaveBeenCalledTimes(1));
+            expect(client.calls).toHaveLength(2);
+            const selectedPut = override ? agentPut : defaultPut;
+            expect(override ? defaultPut : agentPut).not.toHaveBeenCalled();
+            expect(selectedPut.mock.calls.map(([input]) => input.scope)).toEqual([
+                { tenant: 'example', sessionId }, { tenant: 'example', sessionId },
+            ]);
+            if (dynamic) {
+                expect(inputCallback.mock.results.map(result => result.value)).toEqual([
+                    { image: 'url' }, { image: 'url' }, { image: 'base64' },
+                ]);
+            }
+            const outbound = client.calls[1].messages.find(msg => msg.type === 'tool');
+            expect(outbound?.content).toContain('Read complete');
+            expect(outbound?.content).toContain('exceeded 5 byte request media budget');
+            expect(outbound?.resolvedMedia).toEqual([
+                { type: 'image', mimeType: 'image/png', url: 'data:image/png;base64,Zmlyc3Q=' },
+            ]);
+        }
+        finally {
+            await host.stop();
         }
     });
 });

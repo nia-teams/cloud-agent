@@ -369,6 +369,8 @@ const runtime = new AgentRuntime({
 
 #### 实现与使用注意事项
 
+在 `AgentHost` 的内置回合中，`AgentHostConfig.mediaStore` 是共享默认值。解析得到的 `AgentConfig` 可以覆盖 `mediaStore`，并配置 `mediaInput`（支持动态回调）、`mediaScope` 和 `maxRequestMediaBytes`。如果工具执行期间收到新用户输入，媒体引用仍保留在 `tool.result` 事件中，并与普通工具结果采用相同的解析方式。
+
 - **预处理只做一次，不要在每次发请求时现读源文件或重复转换**：图片缩放/裁切、PDF 抽页、音视频转码应在工具执行时、调用 `ctx.storeMedia` 之前一次性完成；存入 `MediaStore` 的应是规整后的成品字节。后续轮次组装请求时只读 `MediaStore` 中的成品，不重读原文件也不重复转码。
 - **不要只实现 Base64，也不要在进程内缓存 Base64**：仅支持 Base64 会在大文件、视频或限制 Base64 体积的上游接口上失败；仅支持 URL 又无法服务私有内网文件或只收 Base64 的上游通道。生产 `MediaStore`（如 MongoDB GridFS、OSS/S3、本地磁盘）应同时支持 `getBytes` 与 `getPublicUrl`：`getBytes` 返回的字节仅在当次请求编码为 Base64 后释放，避免在进程内维护全局 Base64 缓存导致 OOM；`getPublicUrl` 可在首次需要 URL 时懒上传对象存储并持久化缓存返回的 HTTPS URL，避免每次请求重复上传（工具执行和请求发送阶段都可能调用 `getPublicUrl`）。
 - **预算与优雅降级**：会话存储只保存 `MediaRef` 指针。请求前运行时按从新到旧的顺序为 Base64 媒体分配原始字节预算（默认 20 MiB，`maxRequestMediaBytes` 可调），URL 媒体不占该预算。缺失、当前模型不支持或超出预算的媒体，仅在本次请求中替换为文字提示，不改写会话历史，也不中断会话。

@@ -9,7 +9,7 @@ type MediaBlock = {
     source: ReturnType<typeof parseMediaUrl>;
 };
 type TextBlock = { type: 'text'; text: string };
-function toolMediaBlock(part: ResolvedMediaPart): MediaBlock {
+function mediaBlock(part: ResolvedMediaPart): MediaBlock {
     if (part.type !== 'image' && part.type !== 'pdf')
         throw unsupportedMedia('Anthropic', part.type);
     return { type: part.type === 'pdf' ? 'document' : 'image', source: parseMediaUrl(part.url) };
@@ -60,9 +60,11 @@ export class AnthropicAdapter implements ProviderAdapter {
         for (const msg of sourceMessages) {
             let entry: AnthropicMessage;
             if (msg.type === 'event') {
+                const text = [msg.content, renderAiPostContexts(msg.context)].filter(Boolean).join('\n\n');
                 entry = { role: 'user', content: [
                         ...(msg.attachments ?? []).map((a): AnthropicContentBlock => ({ type: a.type, source: { type: 'base64', media_type: a.mediaType, data: a.data } })),
-                        { type: 'text', text: [msg.content, renderAiPostContexts(msg.context)].filter(Boolean).join('\n\n') },
+                        ...(text || !msg.resolvedMedia?.length ? [{ type: 'text' as const, text }] : []),
+                        ...(msg.resolvedMedia ?? []).map(mediaBlock),
                     ] };
             }
             else if (msg.type === 'assistant') {
@@ -106,7 +108,7 @@ export class AnthropicAdapter implements ProviderAdapter {
                             tool_use_id: msg.toolCallId,
                             content: msg.resolvedMedia?.length ? [
                                 ...(text ? [{ type: 'text' as const, text }] : []),
-                                ...msg.resolvedMedia.map(toolMediaBlock),
+                                ...msg.resolvedMedia.map(mediaBlock),
                             ] : text,
                             is_error: msg.isError || undefined,
                         },

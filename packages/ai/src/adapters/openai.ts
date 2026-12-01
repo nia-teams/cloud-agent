@@ -45,12 +45,16 @@ export class OpenAIAdapter implements ProviderAdapter {
                 if (this.target === 'chat' && msg.attachments?.some((a) => a.type === 'document')) {
                     throw new Error('OpenAIAdapter: document attachments are unsupported by the OpenAI-compatible chat converter; use an Anthropic or Gemini client for document input.');
                 }
-                result.push({ role: 'user', content: msg.attachments?.length ? [
+                result.push({
+                    role: 'user',
+                    ...(msg.resolvedMedia?.length ? { resolvedMedia: msg.resolvedMedia } : {}),
+                    content: msg.attachments?.length ? [
                         ...msg.attachments.map((a) => a.type === 'document'
                             ? { type: 'file' as const, file: { file_data: `data:${a.mediaType};base64,${a.data}`, filename: 'document.pdf' } }
                             : { type: 'image_url' as const, image_url: { url: `data:${a.mediaType};base64,${a.data}` } }),
                         { type: 'text', text },
-                    ] : text });
+                    ] : text,
+                });
             }
             else if (msg.type === 'assistant') {
                 const assistantMsg: OpenAIMessage = {

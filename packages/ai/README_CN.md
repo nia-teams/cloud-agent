@@ -190,7 +190,7 @@ const gemini = new GeminiClient({
 
 ## 工具返回原生媒体
 
-`LLMChatRequest` 接收 `OutboundAgentMessage[]`，其中工具结果可以携带 `resolvedMedia`。每项可使用 HTTPS URL 或 base64 数据 URI。持久化的 `ToolMessage.media` 只包含 `MediaRef` 引用；为 `AgentRuntime` 配置 `MediaStore` 即可自动解析。
+`LLMChatRequest` 接收 `OutboundAgentMessage[]`，其中 `ToolMessage` 和 `EventMessage` 都可以携带 `resolvedMedia`。每项可使用 HTTPS URL 或 base64 数据 URI。持久化消息的 `media` 只包含 `MediaRef` 引用；为 `AgentRuntime` 配置 `MediaStore` 即可自动解析。新用户输入与工具结果交错时，所支持的媒体会作为结果事件的用户消息内容发送，而不是作为工具输出块发送。
 
 | 协议 | 工具结果中的原生媒体 |
 | --- | --- |

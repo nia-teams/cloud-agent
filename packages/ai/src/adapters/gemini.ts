@@ -30,6 +30,9 @@ export class GeminiAdapter implements ProviderAdapter {
         const result: GeminiContent[] = [];
         const flattened = mergeSystemInjectionsIntoFollowingMessage(messages);
         for (const msg of flattened) {
+            const firstMedia = (msg.type === 'tool' || msg.type === 'event') ? msg.resolvedMedia?.[0] : undefined;
+            if (firstMedia)
+                throw unsupportedMedia('Gemini', firstMedia.type);
             if (msg.type === 'event') {
                 this.pushMerged(result, {
                     role: 'user',
@@ -73,9 +76,6 @@ export class GeminiAdapter implements ProviderAdapter {
                 this.pushMerged(result, { role: 'model', parts });
             }
             else if (msg.type === 'tool') {
-                const firstMedia = msg.resolvedMedia?.[0];
-                if (firstMedia)
-                    throw unsupportedMedia('Gemini', firstMedia.type);
                 const funcName = this.findToolCallName(messages, msg.toolCallId);
                 let responseObj: Record<string, unknown>;
                 if (msg.isError) {

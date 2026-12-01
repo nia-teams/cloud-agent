@@ -33,6 +33,7 @@ export interface EventMessage {
     type: 'event';
     eventType: string;
     content: string;
+    media?: MediaRef[];
     context?: AiPostContext[];
     attachments?: Array<{
         type: 'image' | 'document';
@@ -86,7 +87,7 @@ export interface SystemInjectionMessage {
 }
 export type AgentMessage = EventMessage | AssistantMessage | ToolMessage | SystemInjectionMessage;
 /** A request-only projection. Conversation storage uses AgentMessage. */
-export type OutboundAgentMessage = Exclude<AgentMessage, ToolMessage> | (ToolMessage & {
+export type OutboundAgentMessage = Exclude<AgentMessage, ToolMessage | EventMessage> | ((ToolMessage | EventMessage) & {
     resolvedMedia?: ResolvedMediaPart[];
 });
 export interface ToolCallRecord {

@@ -284,7 +284,7 @@ function normalizeMessages(messages: readonly OpenAIMessageParam[]): OpenAIMessa
         return { ...message, content };
     });
 }
-function toolMediaBlock(part: ResolvedMediaPart): OpenAIMediaBlock {
+function mediaBlock(part: ResolvedMediaPart): OpenAIMediaBlock {
     if (part.type === 'pdf')
         throw unsupportedMedia('OpenAI Chat Completions', part.type);
     const source = parseMediaUrl(part.url);
@@ -300,7 +300,7 @@ function toolMediaBlock(part: ResolvedMediaPart): OpenAIMediaBlock {
         };
     }
 }
-function appendToolMedia(messages: OpenAIMessageParam[]): OpenAIMessageParam[] {
+function serializeResolvedMedia(messages: OpenAIMessageParam[]): OpenAIMessageParam[] {
     if (!messages.some(message => message.resolvedMedia?.length))
         return messages;
     const result: OpenAIMessageParam[] = [];
@@ -314,13 +314,15 @@ function appendToolMedia(messages: OpenAIMessageParam[]): OpenAIMessageParam[] {
     for (const { resolvedMedia, ...message } of messages) {
         if (message.role !== 'tool')
             flush();
-        const blocks = resolvedMedia?.map(toolMediaBlock) ?? [];
+        const blocks = resolvedMedia?.map(mediaBlock) ?? [];
         if (message.role === 'tool') {
             for (const block of blocks)
                 queued.push(block);
         }
-        else if (blocks.length && typeof message.content === 'string') {
-            message.content = [{ type: 'text', text: message.content }, ...blocks];
+        else if (blocks.length) {
+            const content = Array.isArray(message.content) ? message.content
+                : message.content ? [{ type: 'text' as const, text: message.content }] : [];
+            message.content = [...content, ...blocks];
         }
         result.push(message);
     }
@@ -390,7 +392,7 @@ export class OpenAIClient implements ILLMClient {
         if (systemPrompt) {
             openaiMessages.push({ role: 'system', content: systemPrompt });
         }
-        openaiMessages.push(...appendToolMedia(normalizeMessages(providerMessages as OpenAIMessageParam[])));
+        openaiMessages.push(...serializeResolvedMedia(normalizeMessages(providerMessages as OpenAIMessageParam[])));
         const modelLc = this.model.toLowerCase();
         const isQwen = modelLc.startsWith('qwen');
         if (isQwen) {

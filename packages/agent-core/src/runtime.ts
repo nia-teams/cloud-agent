@@ -5,7 +5,7 @@ import { MalformedToolArgumentsError } from '@nia-teams/ai/protocol';
 import type { AgentMessage, AssistantMessage, ToolMessage, AiPostContext, ToolExecutionResult, EventMessage, LLMChatResponse, ToolDefinition, MediaRef, } from '@nia-teams/ai/protocol';
 import { type AgentEvent, type AgentHooks, type AgentRuntimeConfig, type ExitKind, type ExitState, type HookSlot, type Logger, type RunOptions, type RuntimeState, type RuntimePluginHooks, type RuntimeToolResult, type Tool, type ToolContext, type UsageEntry, NOOP_LOGGER, } from './types.js';
 import { createSubagentTool, isSubagentHandoffSignal, } from './tools/builtin/subagent.js';
-import { DEFAULT_MAX_REQUEST_MEDIA_BYTES, resolveToolMedia, storeToolMedia } from './media.js';
+import { DEFAULT_MAX_REQUEST_MEDIA_BYTES, hasMediaRefs, resolveRequestMedia, storeToolMedia } from './media.js';
 export const DEFAULT_MAX_LOOP_ITERATIONS = 200;
 const DEFAULT_LLM_CALL_TIMEOUT_MS = 20 * 60 * 1000;
 const DEFAULT_LLM_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
@@ -494,6 +494,7 @@ export class AgentRuntime {
                 type: 'event',
                 eventType: 'tool.result',
                 content: `[Tool Result] toolCallId=${m.toolCallId} isError=${!!m.isError}\n${m.content}`,
+                ...(m.media?.length ? { media: m.media } : {}),
                 timestamp: new Date(),
             }));
             if (eventBatch.length > 0) {
@@ -677,7 +678,7 @@ export class AgentRuntime {
                         content: cfg.maxIterationsWrapUpPrompt!, timestamp: new Date(),
                     }]
                     : llmReadyMessages as AgentMessage[];
-                const hasMedia = llmMessages.some(message => message.type === 'tool' && message.media?.length);
+                const hasMedia = llmMessages.some(hasMediaRefs);
                 let thinkingStarted = false;
                 let hasEmittedDelta = false;
                 let callDeadline = createLLMDeadline(llmCallTimeoutMs, llmIdleTimeoutMs);
@@ -702,7 +703,7 @@ export class AgentRuntime {
                         try {
                             chatSignal.throwIfAborted();
                             const outboundMessages = hasMedia
-                                ? await waitForLLMCompletion(resolveToolMedia(llmMessages, mediaStore, currentMediaInput(), maxMediaBytes, chatSignal), chatSignal)
+                                ? await waitForLLMCompletion(resolveRequestMedia(llmMessages, mediaStore, currentMediaInput(), maxMediaBytes, chatSignal), chatSignal)
                                 : llmMessages;
                             chatSignal.throwIfAborted();
                             response = await waitForLLMCompletion(client.chat({

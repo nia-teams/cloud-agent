@@ -190,7 +190,7 @@ const gemini = new GeminiClient({
 
 ## Native Tool Media
 
-`LLMChatRequest` accepts `OutboundAgentMessage[]`, which can carry `resolvedMedia` on tool results. Supply each part as an HTTPS URL or a base64 data URI. Persisted `ToolMessage.media` contains only `MediaRef` pointers; use `AgentRuntime` with a `MediaStore` to resolve them automatically.
+`LLMChatRequest` accepts `OutboundAgentMessage[]`, which can carry `resolvedMedia` on `ToolMessage` and `EventMessage`. Supply each part as an HTTPS URL or a base64 data URI. Persisted messages keep only `MediaRef` pointers in `media`; use `AgentRuntime` with a `MediaStore` to resolve them automatically. When a tool result is interleaved with new user input, the supported media becomes part of the result event’s user content rather than a tool output block.
 
 | Protocol | Native tool-result media |
 | --- | --- |

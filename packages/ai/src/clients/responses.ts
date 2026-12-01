@@ -60,7 +60,7 @@ export interface ResponsesReasoningItem {
     }>;
 }
 export type ResponsesInputItem = ResponsesMessageInput | ResponsesFunctionCallInput | ResponsesFunctionCallOutput | ResponsesReasoningItem | Record<string, unknown>;
-function toolMediaBlock(part: ResolvedMediaPart): ResponsesInputContentPart | ResponsesVideoPart {
+function mediaBlock(part: ResolvedMediaPart): ResponsesInputContentPart | ResponsesVideoPart {
     const source = parseMediaUrl(part.url);
     switch (part.type) {
         case 'image': return { type: 'input_image', image_url: part.url };
@@ -875,13 +875,14 @@ export class ResponsesClient implements ILLMClient {
                 });
             }
             else if (msg.role === 'user') {
+                // Interleaved result events are user items, so every supported modality can stay inline.
                 const content = normalizeMessageContent('user', msg.content, i);
                 result.push({
                     type: 'message',
                     role: 'user',
                     content: msg.resolvedMedia?.length ? [
-                        ...(typeof content === 'string' ? [{ type: 'input_text' as const, text: content }] : content),
-                        ...msg.resolvedMedia.map(toolMediaBlock),
+                        ...(typeof content === 'string' ? (content ? [{ type: 'input_text' as const, text: content }] : []) : content),
+                        ...msg.resolvedMedia.map(mediaBlock),
                     ] : content,
                 });
             }
@@ -1007,7 +1008,7 @@ export class ResponsesClient implements ILLMClient {
                 const inline: ResponsesInputContentPart[] = [];
                 const video: ResponsesVideoPart[] = [];
                 for (const part of msg.resolvedMedia ?? []) {
-                    const block = toolMediaBlock(part);
+                    const block = mediaBlock(part);
                     if (block.type === 'input_video')
                         video.push(block);
                     else

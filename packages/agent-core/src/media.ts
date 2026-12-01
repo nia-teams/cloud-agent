@@ -1,4 +1,4 @@
-import type { AgentMessage, MediaInputConfig, OutboundAgentMessage, ResolvedMediaPart } from '@nia-teams/ai/protocol';
+import type { AgentMessage, EventMessage, MediaInputConfig, MediaRef, OutboundAgentMessage, ResolvedMediaPart, ToolMessage } from '@nia-teams/ai/protocol';
 import type { MediaScope, MediaStore, StoreMediaInput, StoreMediaResult } from './types.js';
 
 export const DEFAULT_MAX_REQUEST_MEDIA_BYTES = 20 * 1024 * 1024;
@@ -45,16 +45,20 @@ export async function storeToolMedia(store: MediaStore, input: StoreMediaInput, 
     }
 }
 
-export async function resolveToolMedia(messages: AgentMessage[], store: MediaStore | undefined,
+export function hasMediaRefs(message: AgentMessage): message is (EventMessage | ToolMessage) & { media: MediaRef[] } {
+    return (message.type === 'tool' || message.type === 'event') && !!message.media?.length;
+}
+
+export async function resolveRequestMedia(messages: AgentMessage[], store: MediaStore | undefined,
     mediaInput: MediaInputConfig | undefined, maxBytes: number, signal: AbortSignal): Promise<OutboundAgentMessage[]> {
     const outbound: OutboundAgentMessage[] = [...messages];
     let remaining = maxBytes;
     const overBudget = `exceeded ${budgetLabel(maxBytes)} request media budget`;
     for (let i = messages.length - 1; i >= 0; i--) {
         const message = messages[i];
-        if (message.type !== 'tool' || !message.media?.length)
+        if (!hasMediaRefs(message))
             continue;
-        const { media, ...tool } = message;
+        const { media, ...messageWithoutRefs } = message;
         const resolvedMedia: ResolvedMediaPart[] = [];
         const notes: string[] = [];
         for (const { type, mediaId, mimeType, sizeBytes } of media) {
@@ -102,8 +106,8 @@ export async function resolveToolMedia(messages: AgentMessage[], store: MediaSto
             notes.push(`[Media unavailable: ${unavailable}. Call read again or continue based on text.]`);
         }
         outbound[i] = {
-            ...tool,
-            content: [tool.content, ...notes].filter(Boolean).join('\n\n'),
+            ...messageWithoutRefs,
+            content: [messageWithoutRefs.content, ...notes].filter(Boolean).join('\n\n'),
             ...(resolvedMedia.length ? { resolvedMedia } : {}),
         };
     }

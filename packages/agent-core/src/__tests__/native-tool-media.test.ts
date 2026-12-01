@@ -84,6 +84,66 @@ describe('native tool media', () => {
             { ...video, url: videoUrl }, { ...image, url: 'data:image/png;base64,aGVsbG8=' },
         ]);
     });
+    it('persists media on interleaved results and resolves it newest-first in this turn and after reload', async () => {
+        const mediaStore = new InMemoryMediaStore();
+        const scope = { sessionId: 'session' };
+        const sizeBytes = 5;
+        const oldMediaId = await mediaStore.put({ ...image, bytes: Buffer.from('older'), sizeBytes, scope });
+        const timestamp = new Date(0);
+        const store = new MemoryStore([
+            { type: 'assistant', content: null, toolCalls: [toolCall('old')], timestamp },
+            { type: 'tool', toolCallId: 'old', content: 'Old result', media: [{ ...image, mediaId: oldMediaId, sizeBytes }], timestamp },
+            userEvent('read'),
+        ]);
+        const input = userEvent('steer while reading');
+        const newMediaTool = storeMedia({ ...image, bytes: Buffer.from('hello') }, { ...image, bytes: Buffer.from('other') });
+        const tool = read(async (args, ctx) => {
+            const result = await newMediaTool.execute(args, ctx);
+            store.enqueue(input);
+            return result;
+        });
+        let mediaInput: MediaInputConfig = { image: 'base64' };
+        const config: AgentRuntimeConfig = { store, sessionId: scope.sessionId, mediaStore, mediaInput: () => mediaInput, maxRequestMediaBytes: sizeBytes };
+        const client = new MockLLMClient([{ toolCalls: [toolCall('read')] }, { content: 'done' }]);
+        await new AgentRuntime(config).run({ client, systemPrompt: '', tools: [tool] });
+
+        const placeholder = store.stored.find(msg => msg.type === 'tool' && msg.toolCallId === 'read');
+        expect(placeholder?.content).toBe('[Tool running...]');
+        expect(placeholder).not.toHaveProperty('media');
+        const persisted = store.stored.find(msg => msg.type === 'event' && msg.eventType === 'tool.result');
+        expect(store.stored.indexOf(placeholder!)).toBeLessThan(store.stored.indexOf(input));
+        expect(store.stored.indexOf(persisted!)).toBeGreaterThan(store.stored.indexOf(input));
+        const resultText = '[Tool Result] toolCallId=read isError=false\nRead result';
+        expect(persisted).toMatchObject({ content: resultText, media: [
+            { ...image, mediaId: expect.any(String), sizeBytes },
+            { ...image, mediaId: expect.any(String), sizeBytes },
+        ] });
+        expect(persisted).not.toHaveProperty('resolvedMedia');
+        const persistedSnapshot = structuredClone(persisted);
+        const outbound = client.calls[1].messages.find(msg => msg.type === 'event' && msg.eventType === 'tool.result');
+        expect(outbound?.content).toContain(resultText);
+        expect(outbound?.content).toContain('exceeded 5 byte request media budget');
+        expect(outbound).not.toHaveProperty('media');
+        expect(outbound).toHaveProperty('resolvedMedia', [{ ...image, url: 'data:image/png;base64,aGVsbG8=' }]);
+        const oldOutbound = client.calls[1].messages.find(msg => msg.type === 'tool' && msg.toolCallId === 'old');
+        expect(oldOutbound?.content).toContain('exceeded 5 byte request media budget');
+        expect(oldOutbound).not.toHaveProperty('resolvedMedia');
+
+        // Reload only the interleaved turn to exercise the request path with event references alone.
+        const reloaded = new MemoryStore(structuredClone(store.stored.slice(2)));
+        const nextRequest = async () => {
+            const nextClient = new MockLLMClient([{ content: 'done' }]);
+            reloaded.enqueue(userEvent('continue'));
+            await new AgentRuntime({ ...config, store: reloaded }).run({ client: nextClient, systemPrompt: '', tools: [] });
+            return nextClient.calls[0].messages.find(msg => msg.type === 'event' && msg.eventType === 'tool.result');
+        };
+        expect(await nextRequest()).toEqual(outbound);
+        await mediaStore.delete(scope);
+        expect((await nextRequest())?.content).toContain('image bytes are missing or expired');
+        mediaInput = {};
+        expect((await nextRequest())?.content).toContain('the current model does not support image media');
+        expect(persisted).toEqual(persistedSnapshot);
+    });
     it('allows a URL store to upload supplied bytes lazily', async () => {
         const mediaStore = new InMemoryMediaStore();
         const uploads = vi.fn(() => videoUrl);

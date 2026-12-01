@@ -1,5 +1,5 @@
 import type { SnapshotReply } from '../protocol/snapshot-stream.js';
-import type { AgentMessage, AgentEvent, ConversationStore, Tool, AgentHooks, ILLMClient, Logger, SubagentProfile, UsageRecorder, } from '../types.js';
+import type { AgentMessage, AgentEvent, ConversationStore, Tool, AgentHooks, ILLMClient, Logger, MediaInputConfig, MediaStore, SubagentProfile, UsageRecorder, } from '../types.js';
 import type { CronConfig, CronHandle, ScheduledTaskConfig, } from './cron/types.js';
 export interface DocStore {
     insertOne<T extends Record<string, unknown>>(collection: string, doc: T): Promise<void>;
@@ -79,6 +79,10 @@ export interface AgentConfig {
     hooks?: AgentHooks | AgentHooks[];
     formatMessagesForLLM?: ((messages: AgentMessage[]) => Promise<AgentMessage[]>) | Array<(messages: AgentMessage[]) => Promise<AgentMessage[]>>;
     usage?: UsageRecorder;
+    mediaStore?: MediaStore;
+    mediaInput?: MediaInputConfig | (() => MediaInputConfig | undefined);
+    mediaScope?: Record<string, unknown>;
+    maxRequestMediaBytes?: number;
     largeToolResult?: import('../builtins/large-tool-result.js').LargeToolResultOptions;
     prefetchHook?: (sessionId: string) => Promise<void>;
     subagentProfiles?: SubagentProfile[];
@@ -108,6 +112,8 @@ export type ResolveAgentConfig = (sessionId: string) => Promise<TurnConfig> | Tu
 export interface AgentHostConfig {
     docStore: DocStore;
     pubSub: PubSub;
+    /** Default store for built-in turns without an AgentConfig override. */
+    mediaStore?: MediaStore;
     logger?: Logger;
     contextPruning?: boolean;
     resolveAgentConfig: ResolveAgentConfig;

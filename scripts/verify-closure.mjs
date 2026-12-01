@@ -9,12 +9,13 @@ const ai = read('packages/ai/package.json');
 const core = read('packages/agent-core/package.json');
 assert.deepEqual(Object.keys(ai.dependencies).sort(), ['@anthropic-ai/sdk', 'openai', 'undici'].sort());
 assert.deepEqual(Object.keys(core.dependencies).sort(), ['@nia-teams/ai', 'cron-parser', 'nanoid'].sort());
-for (const [pkg, version] of [[ai, '0.1.4'], [core, '0.1.2']]) {
- assert.equal(pkg.version, version); assert.equal(pkg.license, 'MIT'); assert.equal(pkg.type, 'module'); assert.equal(pkg.engines.node, '>=20');
+const lock = read('package-lock.json');
+for (const [pkg, workspace] of [[ai, 'packages/ai'], [core, 'packages/agent-core']]) {
+ assert.equal(pkg.version, lock.packages[workspace].version); assert.equal(pkg.license, 'MIT'); assert.equal(pkg.type, 'module'); assert.equal(pkg.engines.node, '>=20');
  for (const entry of ['dist', 'skills', 'README.md', 'README_CN.md', 'LICENSE']) assert(pkg.files.includes(entry));
 }
-assert.equal(core.dependencies['@nia-teams/ai'], '^0.1.3');
-const lock = read('package-lock.json');
+assert.equal(core.dependencies['@nia-teams/ai'], `^${ai.version}`);
+assert.equal(core.dependencies['@nia-teams/ai'], lock.packages['packages/agent-core'].dependencies['@nia-teams/ai']);
 const driverNames = ['mongo' + 'db', 'io' + 'redis', 'fast' + 'ify'];
 for (const [name, pkg] of Object.entries(lock.packages)) {
  assert(pkg.dev === true || !driverNames.some(driver => name.endsWith('/' + driver)), `Unexpected driver: ${name}`);

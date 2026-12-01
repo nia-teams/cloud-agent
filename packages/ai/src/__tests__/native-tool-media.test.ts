@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AnthropicClient, GeminiClient, OpenAIClient, ResponsesClient } from '../index.js';
-import type { OutboundAgentMessage, ResolvedMediaPart } from '../protocol/index.js';
+import type { EventMessage, OutboundAgentMessage, ResolvedMediaPart } from '../protocol/index.js';
 
 const uris = {
     image: ['https://media.example/image.png', 'data:image/png;base64,aGVsbG8='],
@@ -129,6 +129,88 @@ describe('native tool-result wire serialization', () => {
         const { fetch } = capture({});
         await expect(new ResponsesClient(options).chat({ messages: batch([{ type: 'pdf', url }], []) }))
             .rejects.toThrow('Resolved media requires an HTTPS URL or a base64 data URI');
+        expect(fetch).not.toHaveBeenCalled();
+    });
+});
+
+
+describe('interleaved tool-result wire serialization', () => {
+    const resultText = '[Tool Result] toolCallId=a isError=false\nRead result';
+    const event = (resolvedMedia: ResolvedMediaPart[], extra?: Partial<EventMessage>): OutboundAgentMessage => ({
+        type: 'event', eventType: 'tool.result', content: resultText, timestamp, ...extra, resolvedMedia,
+    });
+    const interleaved = (resolvedMedia: ResolvedMediaPart[], extra?: Partial<EventMessage>) => [
+        ...batch([], []), event(resolvedMedia, extra),
+    ];
+    const parts = (...modalities: ResolvedMediaPart['type'][]): ResolvedMediaPart[] =>
+        modalities.flatMap(type => uris[type].map(url => ({ type, url })));
+
+    it('adds media to OpenAI Chat Completions event content alongside legacy attachments and context', async () => {
+        const { bodies } = capture({ choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] });
+        const messages = interleaved(parts('image', 'audio', 'video'), {
+            attachments: [{ type: 'image', mediaType: 'image/gif', data: 'YQ==' }], context: ['Context'],
+        });
+        const snapshot = structuredClone(messages);
+        await new OpenAIClient(options).chat({ messages });
+        expect(messages).toEqual(snapshot);
+        expect(bodies[0].messages.slice(1)).toEqual([
+            { role: 'tool', tool_call_id: 'a', content: 'Result a' },
+            { role: 'tool', tool_call_id: 'b', content: 'Result b' },
+            { role: 'user', content: 'Next' },
+            { role: 'user', content: [
+                { type: 'image_url', image_url: { url: 'data:image/gif;base64,YQ==' } },
+                { type: 'text', text: `${resultText}\n\nContext` },
+                ...uris.image.map(url => ({ type: 'image_url', image_url: { url } })),
+                { type: 'input_audio', input_audio: { data: uris.audio[0], format: 'mp3' } },
+                { type: 'input_audio', input_audio: { data: 'aGVsbG8=', format: 'wav' } },
+                ...uris.video.map(url => ({ type: 'video_url', video_url: { url } })),
+            ] },
+        ]);
+    });
+
+    it('keeps Responses image, audio, video, and PDF inside the interleaved user item', async () => {
+        const { bodies } = capture({ id: 'response', status: 'completed', output: [] });
+        await new ResponsesClient(options).chat({ messages: interleaved(parts('image', 'audio', 'video', 'pdf')) });
+        expect(bodies[0].input.slice(2)).toEqual([
+            { type: 'function_call_output', call_id: 'a', output: 'Result a' },
+            { type: 'function_call_output', call_id: 'b', output: 'Result b' },
+            { type: 'message', role: 'user', content: 'Next' },
+            { type: 'message', role: 'user', content: [
+                { type: 'input_text', text: resultText },
+                ...uris.image.map(url => ({ type: 'input_image', image_url: url })),
+                { type: 'input_audio', audio_url: uris.audio[0] },
+                { type: 'input_audio', data: 'aGVsbG8=', format: 'wav' },
+                ...uris.video.map(url => ({ type: 'input_video', video_url: url })),
+                { type: 'input_file', file_url: uris.pdf[0] },
+                { type: 'input_file', filename: 'document.pdf', file_data: uris.pdf[1] },
+            ] },
+        ]);
+    });
+
+    it('adds Anthropic image and document blocks after the interleaved event text in the merged user message', async () => {
+        const { bodies } = capture({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: {} });
+        await new AnthropicClient(options).chat({ messages: interleaved(parts('image', 'pdf')) });
+        expect(bodies[0].messages[1]).toEqual({ role: 'user', content: [
+            { type: 'tool_result', tool_use_id: 'a', content: 'Result a' },
+            { type: 'tool_result', tool_use_id: 'b', content: 'Result b' },
+            { type: 'text', text: 'Next' },
+            { type: 'text', text: resultText },
+            { type: 'image', source: { type: 'url', url: uris.image[0] } },
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' } },
+            { type: 'document', source: { type: 'url', url: uris.pdf[0] } },
+            { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'aGVsbG8=' } },
+        ] });
+    });
+
+    it.each([
+        { Client: OpenAIClient, protocol: 'OpenAI Chat Completions', type: 'pdf' },
+        { Client: AnthropicClient, protocol: 'Anthropic', type: 'audio' },
+        { Client: AnthropicClient, protocol: 'Anthropic', type: 'video' },
+        { Client: GeminiClient, protocol: 'Gemini', type: 'image' },
+    ] as const)('$protocol rejects unsupported event $type media before sending', async ({ Client, protocol, type }) => {
+        const { fetch } = capture({});
+        await expect(new Client(options).chat({ messages: interleaved(parts(type)) }))
+            .rejects.toThrow(`${protocol} does not support ${type} media in tool results`);
         expect(fetch).not.toHaveBeenCalled();
     });
 });
