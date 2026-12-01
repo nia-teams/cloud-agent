@@ -2,6 +2,7 @@
 name: cloud-agent
 description: Work in the cloud-agent repo (@nia-teams/ai, @nia-teams/agent-core): choose the package, run examples, and pass repo checks before delivery.
 ---
+For native tool media, configure `AgentRuntime` with a `MediaStore` and the selected model’s `mediaInput`. Conversation history holds references; protocol clients serialize resolved media.
 
 `@nia-teams/ai` provides LLM protocol clients, `withFallback`, `generateImage`, and `createDecisionClient`.
 `@nia-teams/agent-core` provides `AgentRuntime` (single-process turn loop) and `@nia-teams/agent-core/host` (`AgentHost` for multi-replica deployment: one replica per session, stream resume after disconnect, takeover after crash).

@@ -1,4 +1,6 @@
 import { OpenAIAdapter } from '../adapters/openai.js';
+import { audioFormat, parseMediaUrl } from '../adapters/media.js';
+import type { ResolvedMediaPart } from '../protocol/types.js';
 import { _iterSSEMessages } from 'openai/streaming';
 import type { Dispatcher } from 'undici';
 import { createProxyDispatcher, getDefaultHttpDispatcher } from '../proxy-dispatcher.js';
@@ -19,12 +21,20 @@ export type ResponsesInputContentPart = {
     file_url?: string;
     file_id?: string;
     filename?: string;
+} | {
+    type: 'input_audio';
+    audio_url: string;
+} | {
+    type: 'input_audio';
+    data: string;
+    format: 'mp3' | 'wav';
 };
+type ResponsesVideoPart = { type: 'input_video'; video_url: string };
 export interface ResponsesMessageInput {
     type?: 'message';
     id?: string;
     role: 'system' | 'developer' | 'user' | 'assistant';
-    content: string | ResponsesInputContentPart[];
+    content: string | Array<ResponsesInputContentPart | ResponsesVideoPart>;
     status?: string;
 }
 export interface ResponsesFunctionCallInput {
@@ -38,7 +48,7 @@ export interface ResponsesFunctionCallInput {
 export interface ResponsesFunctionCallOutput {
     type: 'function_call_output';
     call_id: string;
-    output: string;
+    output: string | ResponsesInputContentPart[];
 }
 export interface ResponsesReasoningItem {
     type: 'reasoning';
@@ -50,6 +60,19 @@ export interface ResponsesReasoningItem {
     }>;
 }
 export type ResponsesInputItem = ResponsesMessageInput | ResponsesFunctionCallInput | ResponsesFunctionCallOutput | ResponsesReasoningItem | Record<string, unknown>;
+function toolMediaBlock(part: ResolvedMediaPart): ResponsesInputContentPart | ResponsesVideoPart {
+    const source = parseMediaUrl(part.url);
+    switch (part.type) {
+        case 'image': return { type: 'input_image', image_url: part.url };
+        case 'video': return { type: 'input_video', video_url: part.url };
+        case 'audio': return source.type === 'url'
+            ? { type: 'input_audio', audio_url: source.url }
+            : { type: 'input_audio', data: source.data, format: audioFormat(source.media_type) };
+        case 'pdf': return source.type === 'url'
+            ? { type: 'input_file', file_url: source.url }
+            : { type: 'input_file', filename: 'document.pdf', file_data: part.url };
+    }
+}
 interface ResponsesMessageOutputContent {
     type: 'output_text' | 'refusal';
     text?: string;
@@ -118,6 +141,7 @@ interface OpenAIMessage {
         };
     }>;
     tool_call_id?: string;
+    resolvedMedia?: ResolvedMediaPart[];
     reasoning_content?: string;
     reasoning_details?: unknown[];
 }
@@ -837,8 +861,12 @@ export class ResponsesClient implements ILLMClient {
     }
     private convertMessages(messages: OpenAIMessage[]): ResponsesInputItem[] {
         const result: ResponsesInputItem[] = [];
+        const pendingVideos: ResponsesMessageInput[] = [];
+        const flushVideos = () => { result.push(...pendingVideos.splice(0)); };
         for (let i = 0; i < messages.length; i++) {
             const msg = messages[i];
+            if (msg.role !== 'tool')
+                flushVideos();
             if (msg.role === 'system') {
                 result.push({
                     type: 'message',
@@ -847,10 +875,14 @@ export class ResponsesClient implements ILLMClient {
                 });
             }
             else if (msg.role === 'user') {
+                const content = normalizeMessageContent('user', msg.content, i);
                 result.push({
                     type: 'message',
                     role: 'user',
-                    content: normalizeMessageContent('user', msg.content, i),
+                    content: msg.resolvedMedia?.length ? [
+                        ...(typeof content === 'string' ? [{ type: 'input_text' as const, text: content }] : content),
+                        ...msg.resolvedMedia.map(toolMediaBlock),
+                    ] : content,
                 });
             }
             else if (msg.role === 'assistant') {
@@ -971,13 +1003,27 @@ export class ResponsesClient implements ILLMClient {
                 }
             }
             else if (msg.role === 'tool') {
+                const text = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '');
+                const inline: ResponsesInputContentPart[] = [];
+                const video: ResponsesVideoPart[] = [];
+                for (const part of msg.resolvedMedia ?? []) {
+                    const block = toolMediaBlock(part);
+                    if (block.type === 'input_video')
+                        video.push(block);
+                    else
+                        inline.push(block);
+                }
                 result.push({
                     type: 'function_call_output',
                     call_id: msg.tool_call_id || '',
-                    output: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? ''),
+                    output: inline.length ? [{ type: 'input_text', text }, ...inline] : text,
                 });
+                // Video is valid on a user item, after all parallel tool outputs.
+                if (video.length)
+                    pendingVideos.push({ type: 'message', role: 'user', content: video });
             }
         }
+        flushVideos();
         return result;
     }
     private parseResponse(response: ResponsesResponse, upstreamMeta: UpstreamRequestMeta = { upstreamRequestId: null, upstreamCompletionId: null }): LLMChatResponse {

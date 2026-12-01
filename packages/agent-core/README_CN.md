@@ -26,6 +26,7 @@ AI 编程助手可加载 `node_modules/@nia-teams/agent-core/skills/agent-core/S
   - [事件类型（`StreamEvent`）](#事件类型streamevent)
 - [工具与并发执行](#工具与并发执行)
   - [定义工具与自定义事件](#定义工具与自定义事件)
+  - [工具返回原生媒体](#工具返回原生媒体)
   - [并发执行顺序](#并发执行顺序)
   - [动态激活工具](#动态激活工具)
 - [Steering 与会话唤醒](#steering-与会话唤醒)
@@ -306,6 +307,72 @@ const deployTool: Tool = {
   },
 };
 ```
+
+### 工具返回原生媒体
+
+#### 设计背景
+
+在多轮 Agent 会话中让工具返回图片、音频、视频或 PDF，直接把原始媒体塞进消息历史会撞上三个实际约束：
+
+1. **会话存储与内存上限**：Base64 会使体积膨胀约 33%，写入会话存储会迅速触及数据库单文档上限（如 MongoDB 的 16 MiB）并推高进程内存。
+2. **传输方式无法只选一种**：部分模型或视频通道对 Base64 设有严格的体积墙（如 10 MiB），需要传公网 HTTPS URL；而内网私有文件或海外通道往往不能挂公网，只能传内联 Base64。
+3. **跨轮重放与中途切模型**：历史轮次读取过的媒体会在后续多轮被重复发送，中途还可能切换到支持模态或传输方式不同的模型。
+
+因此运行时将「媒体存储」与「协议传输」拆开：工具只管把预处理后的成品写入 `MediaStore` 并返回轻量 `MediaRef` 指针；发请求前由运行时根据当前模型的 `mediaInput` 实时解析为 HTTPS URL 或 Base64。
+
+#### 配置与用法
+
+```ts
+import { readFile } from "node:fs/promises";
+import {
+  AgentRuntime,
+  InMemoryConversationStore,
+  InMemoryMediaStore,
+  type MediaInputConfig,
+  type Tool,
+} from "@nia-teams/agent-core";
+
+const mediaStore = new InMemoryMediaStore();
+let currentMediaInput: MediaInputConfig = { image: "base64", video: "url", pdf: "url" };
+
+const readImageTool: Tool = {
+  name: "read_image",
+  description: "Read a local image and return it to the model",
+  inputSchema: {
+    type: "object",
+    properties: { path: { type: "string" } },
+    required: ["path"],
+  },
+  execute: async (input, ctx) => {
+    if (!ctx.storeMedia) return { content: "MediaStore is not configured.", isError: true };
+    // 预处理（如缩放、裁切、转码）在写入 MediaStore 前一次性完成
+    const bytes = await readFile(String(input.path));
+    const stored = await ctx.storeMedia({
+      bytes,
+      type: "image",
+      mimeType: "image/png",
+    });
+    if (!stored.ok) return { content: stored.error, isError: true };
+    return { content: `Loaded ${input.path}`, media: [stored.media] };
+  },
+};
+
+const runtime = new AgentRuntime({
+  store: new InMemoryConversationStore(),
+  sessionId: "session-1",
+  mediaStore,
+  // 传入回调可在会话中途切换模型时动态生效
+  mediaInput: () => currentMediaInput,
+  maxRequestMediaBytes: 20 * 1024 * 1024, // 默认 20 MiB（仅统计 Base64 原始字节）
+});
+```
+
+#### 实现与使用注意事项
+
+- **预处理只做一次，不要在每次发请求时现读源文件或重复转换**：图片缩放/裁切、PDF 抽页、音视频转码应在工具执行时、调用 `ctx.storeMedia` 之前一次性完成；存入 `MediaStore` 的应是规整后的成品字节。后续轮次组装请求时只读 `MediaStore` 中的成品，不重读原文件也不重复转码。
+- **不要只实现 Base64，也不要在进程内缓存 Base64**：仅支持 Base64 会在大文件、视频或限制 Base64 体积的上游接口上失败；仅支持 URL 又无法服务私有内网文件或只收 Base64 的上游通道。生产 `MediaStore`（如 MongoDB GridFS、OSS/S3、本地磁盘）应同时支持 `getBytes` 与 `getPublicUrl`：`getBytes` 返回的字节仅在当次请求编码为 Base64 后释放，避免在进程内维护全局 Base64 缓存导致 OOM；`getPublicUrl` 可在首次需要 URL 时懒上传对象存储并持久化缓存返回的 HTTPS URL，避免每次请求重复上传（工具执行和请求发送阶段都可能调用 `getPublicUrl`）。
+- **预算与优雅降级**：会话存储只保存 `MediaRef` 指针。请求前运行时按从新到旧的顺序为 Base64 媒体分配原始字节预算（默认 20 MiB，`maxRequestMediaBytes` 可调），URL 媒体不占该预算。缺失、当前模型不支持或超出预算的媒体，仅在本次请求中替换为文字提示，不改写会话历史，也不中断会话。
+- **作用域与清理**：`InMemoryMediaStore` 仅在当前进程内存保存数据，只接收已有 URL、不负责上传字节，适用于单进程开发与测试。写入时运行时附加 `sessionId` 和可选的 `mediaScope` 字段，业务在会话归档或清理对应范围时调用 `mediaStore.delete(scope)` 删除媒体。
 
 ### 并发执行顺序
 

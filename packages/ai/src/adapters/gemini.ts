@@ -1,8 +1,9 @@
 import { assertCanonicalMessages } from './types.js';
 import type { ProviderAdapter } from './types.js';
-import type { AgentMessage, } from '@nia-teams/ai/protocol';
+import type { OutboundAgentMessage, } from '@nia-teams/ai/protocol';
 import { mergeSystemInjectionsIntoFollowingMessage } from './system-injection.js';
 import { renderAiPostContexts } from '@nia-teams/ai/protocol';
+import { unsupportedMedia } from './media.js';
 interface GeminiPart {
     inlineData?: {
         mimeType: string;
@@ -24,7 +25,7 @@ interface GeminiContent {
     parts: GeminiPart[];
 }
 export class GeminiAdapter implements ProviderAdapter {
-    fromStorage(messages: AgentMessage[], _systemPrompt: string, _currentModel?: string): unknown[] {
+    fromStorage(messages: OutboundAgentMessage[], _systemPrompt: string, _currentModel?: string): unknown[] {
         assertCanonicalMessages(messages);
         const result: GeminiContent[] = [];
         const flattened = mergeSystemInjectionsIntoFollowingMessage(messages);
@@ -72,6 +73,9 @@ export class GeminiAdapter implements ProviderAdapter {
                 this.pushMerged(result, { role: 'model', parts });
             }
             else if (msg.type === 'tool') {
+                const firstMedia = msg.resolvedMedia?.[0];
+                if (firstMedia)
+                    throw unsupportedMedia('Gemini', firstMedia.type);
                 const funcName = this.findToolCallName(messages, msg.toolCallId);
                 let responseObj: Record<string, unknown>;
                 if (msg.isError) {
@@ -108,7 +112,7 @@ export class GeminiAdapter implements ProviderAdapter {
             result.push(entry);
         }
     }
-    private findToolCallName(messages: AgentMessage[], toolCallId: string): string {
+    private findToolCallName(messages: OutboundAgentMessage[], toolCallId: string): string {
         for (let i = messages.length - 1; i >= 0; i--) {
             const msg = messages[i];
             if (msg.type === 'assistant' && msg.toolCalls) {

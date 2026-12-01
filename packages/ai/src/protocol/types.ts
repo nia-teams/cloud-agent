@@ -8,8 +8,25 @@ export type AiPostContext = string | {
     count: number;
     message?: string;
 };
+export type MediaModality = 'image' | 'audio' | 'video' | 'pdf';
+export type MediaTransport = 'base64' | 'url';
+export type MediaInputConfig = Partial<Record<MediaModality, MediaTransport>>;
+export interface MediaRef {
+    type: MediaModality;
+    mediaId: string;
+    mimeType: string;
+    sizeBytes: number;
+}
+export interface ResolvedMediaPart {
+    type: MediaModality;
+    /** An HTTPS URL or a base64 data URI. */
+    url: string;
+    mimeType?: string;
+}
 export interface ToolExecutionResult {
     content: string;
+    isError?: boolean;
+    media?: MediaRef[];
     guidance?: AiPostContext[];
 }
 export interface EventMessage {
@@ -42,6 +59,7 @@ export interface ToolMessage {
     type: 'tool';
     toolCallId: string;
     content: string;
+    media?: MediaRef[];
     guidance?: AiPostContext[];
     isError?: boolean;
     lazy?: boolean;
@@ -67,6 +85,10 @@ export interface SystemInjectionMessage {
     timestamp: Date;
 }
 export type AgentMessage = EventMessage | AssistantMessage | ToolMessage | SystemInjectionMessage;
+/** A request-only projection. Conversation storage uses AgentMessage. */
+export type OutboundAgentMessage = Exclude<AgentMessage, ToolMessage> | (ToolMessage & {
+    resolvedMedia?: ResolvedMediaPart[];
+});
 export interface ToolCallRecord {
     id: string;
     name: string;
@@ -87,7 +109,7 @@ export interface StreamDelta {
     partialJson?: string;
 }
 export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-export interface LLMChatRequest<TMessage = AgentMessage> {
+export interface LLMChatRequest<TMessage = OutboundAgentMessage> {
     messages: TMessage[];
     tools?: ToolDefinition[];
     /** Disable tool calls without removing definitions from the prompt-cache prefix. */
@@ -139,7 +161,7 @@ export interface LLMChatResponse {
     };
     usedFallbackModel?: string;
 }
-export interface ILLMClient<TMessage = AgentMessage> {
+export interface ILLMClient<TMessage = OutboundAgentMessage> {
     chat(request: LLMChatRequest<TMessage>): Promise<LLMChatResponse>;
     getProviderName(): string;
     getModelName(): string;

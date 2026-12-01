@@ -21,6 +21,7 @@ AI coding assistants can load `node_modules/@nia-teams/ai/skills/ai/SKILL.md` ([
   - [2. OpenAI Chat Completions (`openai-completions`)](#2-openai-chat-completions-openai-completions)
   - [3. OpenAI Responses (`openai-responses`)](#3-openai-responses-openai-responses)
   - [4. Google Gemini GenerateContent (`gemini`)](#4-google-gemini-generatecontent-gemini)
+- [Native Tool Media](#native-tool-media)
 - [Three-Tier Fallback (`withFallback`)](#three-tier-fallback-withfallback)
 - [Reasoning Replay & Cross-Protocol Continuity](#reasoning-replay--cross-protocol-continuity)
 - [Tool Input Repair & On-Demand Loading](#tool-input-repair--on-demand-loading)
@@ -186,6 +187,19 @@ const gemini = new GeminiClient({
 ```
 
 ---
+
+## Native Tool Media
+
+`LLMChatRequest` accepts `OutboundAgentMessage[]`, which can carry `resolvedMedia` on tool results. Supply each part as an HTTPS URL or a base64 data URI. Persisted `ToolMessage.media` contains only `MediaRef` pointers; use `AgentRuntime` with a `MediaStore` to resolve them automatically.
+
+| Protocol | Native tool-result media |
+| --- | --- |
+| OpenAI Chat Completions | Image, audio, and video in one user message after each tool-result batch; tool content stays text. |
+| OpenAI Responses | Image, audio, and PDF in `function_call_output`; video in a user item after parallel outputs. |
+| Anthropic Messages | Image and PDF inside `tool_result.content`. |
+| Gemini GenerateContent | Not supported on tool results. |
+
+Unsupported modalities throw an explicit error. Audio sent as base64 input must be MP3 or WAV. Native media availability also depends on the configured model and endpoint.
 
 ## Three-Tier Fallback (`withFallback`)
 

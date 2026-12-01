@@ -1,4 +1,4 @@
-import type { AgentMessage, SystemInjectionMessage } from '@nia-teams/ai/protocol';
+import type { OutboundAgentMessage, SystemInjectionMessage } from '@nia-teams/ai/protocol';
 export function renderSystemInjectionFallbackText(msg: SystemInjectionMessage): string {
     const lines: string[] = [];
     if (msg.blocks && msg.blocks.length > 0) {
@@ -19,11 +19,11 @@ export function renderSystemInjectionFallbackText(msg: SystemInjectionMessage): 
     }
     return `<system-reminder>\n${lines.join('\n')}\n</system-reminder>`;
 }
-export function mergeSystemInjectionsIntoFollowingMessage(messages: AgentMessage[]): AgentMessage[] {
-    const out: AgentMessage[] = [];
+export function mergeSystemInjectionsIntoFollowingMessage(messages: OutboundAgentMessage[]): OutboundAgentMessage[] {
+    const out: OutboundAgentMessage[] = [];
     let carry: string[] = [];
     const open = new Set<string>();
-    const flushOnto = (msg: AgentMessage): AgentMessage => {
+    const flushOnto = (msg: OutboundAgentMessage): OutboundAgentMessage => {
         const prefix = carry.join('\n\n') + '\n\n';
         carry = [];
         if (msg.type === 'event') {

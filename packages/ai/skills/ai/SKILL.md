@@ -9,5 +9,6 @@ OpenAI-compatible endpoints differ in reasoning parameters; set `supportsThinkin
 Import message types from `@nia-teams/ai/protocol` and wire formatters from `@nia-teams/ai/adapters` when you do not want to load the Anthropic or OpenAI SDKs.
 Wrap clients or lazy factories with `withFallback(primary, { network, policyViolation, refusal })`. After any stream delta has been emitted, `withFallback` does not retry; it rethrows the original error.
 Use `createDecisionClient({ client })` for structured JSON answers and `generateImage` with `protocol: 'openai-images' | 'chat-multimodal'`.
+Native tool media lives in `OutboundAgentMessage.resolvedMedia` on requests. Chat Completions supports image/audio/video, Responses supports image/audio/video/PDF, and Anthropic supports image/PDF; check model-specific capabilities separately.
 
 Exact signatures: `node_modules/@nia-teams/ai/dist/**/*.d.ts`. Reference manual & TypeScript examples: `node_modules/@nia-teams/ai/README.md` (run `.ts` snippets with `npx tsx`).

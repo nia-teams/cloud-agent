@@ -1,4 +1,6 @@
 import { OpenAIAdapter } from '../adapters/openai.js';
+import { audioFormat, parseMediaUrl, unsupportedMedia } from '../adapters/media.js';
+import type { ResolvedMediaPart } from '../protocol/types.js';
 import { MalformedToolArgumentsError, type UpstreamRequestMeta } from '../malformed-tool-arguments.js';
 export { MalformedToolArgumentsError, type UpstreamRequestMeta } from '../malformed-tool-arguments.js';
 import OpenAI from 'openai';
@@ -206,7 +208,14 @@ export interface AnthropicBase64DocumentBlock {
     };
     filename?: string;
 }
-type OpenAIContentPart = OpenAITextBlock | OpenAIImageUrlBlock | OpenAIFileBlock;
+type OpenAIMediaBlock = OpenAIImageUrlBlock | {
+    type: 'input_audio';
+    input_audio: { data: string; format: 'mp3' | 'wav' };
+} | {
+    type: 'video_url';
+    video_url: { url: string };
+};
+type OpenAIContentPart = OpenAITextBlock | OpenAIFileBlock | OpenAIMediaBlock;
 type CompatibleContentPart = OpenAIContentPart | AnthropicBase64ImageBlock | AnthropicBase64DocumentBlock;
 interface OpenAIMessageParam {
     role: 'system' | 'user' | 'assistant' | 'tool';
@@ -220,6 +229,7 @@ interface OpenAIMessageParam {
         };
     }>;
     tool_call_id?: string;
+    resolvedMedia?: ResolvedMediaPart[];
     reasoning_content?: string;
     reasoning_details?: unknown[];
 }
@@ -274,6 +284,49 @@ function normalizeMessages(messages: readonly OpenAIMessageParam[]): OpenAIMessa
         return { ...message, content };
     });
 }
+function toolMediaBlock(part: ResolvedMediaPart): OpenAIMediaBlock {
+    if (part.type === 'pdf')
+        throw unsupportedMedia('OpenAI Chat Completions', part.type);
+    const source = parseMediaUrl(part.url);
+    switch (part.type) {
+        case 'image': return { type: 'image_url', image_url: { url: part.url } };
+        case 'video': return { type: 'video_url', video_url: { url: part.url } };
+        case 'audio': return {
+            type: 'input_audio',
+            // Compatible URL endpoints use the audio URL as data with an MP3 format marker.
+            input_audio: source.type === 'url'
+                ? { data: source.url, format: 'mp3' }
+                : { data: source.data, format: audioFormat(source.media_type) },
+        };
+    }
+}
+function appendToolMedia(messages: OpenAIMessageParam[]): OpenAIMessageParam[] {
+    if (!messages.some(message => message.resolvedMedia?.length))
+        return messages;
+    const result: OpenAIMessageParam[] = [];
+    let queued: OpenAIMediaBlock[] = [];
+    const flush = () => {
+        if (queued.length) {
+            result.push({ role: 'user', content: queued });
+            queued = [];
+        }
+    };
+    for (const { resolvedMedia, ...message } of messages) {
+        if (message.role !== 'tool')
+            flush();
+        const blocks = resolvedMedia?.map(toolMediaBlock) ?? [];
+        if (message.role === 'tool') {
+            for (const block of blocks)
+                queued.push(block);
+        }
+        else if (blocks.length && typeof message.content === 'string') {
+            message.content = [{ type: 'text', text: message.content }, ...blocks];
+        }
+        result.push(message);
+    }
+    flush();
+    return result;
+}
 function applyPromptCacheBreakpoints(messages: OpenAIMessageParam[]): void {
     const system = messages.find((m) => m.role === 'system');
     if (system && typeof system.content === 'string' && system.content.length > 0) {
@@ -281,7 +334,7 @@ function applyPromptCacheBreakpoints(messages: OpenAIMessageParam[]): void {
     }
     for (let i = messages.length - 1; i >= 0; i--) {
         const m = messages[i];
-        if (m.role !== 'user' && m.role !== 'tool')
+        if (m.role !== 'user')
             continue;
         if (typeof m.content === 'string' && m.content.length > 0) {
             m.content = [{ type: 'text', text: m.content, cache_control: { type: 'ephemeral' } }];
@@ -337,7 +390,7 @@ export class OpenAIClient implements ILLMClient {
         if (systemPrompt) {
             openaiMessages.push({ role: 'system', content: systemPrompt });
         }
-        openaiMessages.push(...normalizeMessages(providerMessages as OpenAIMessageParam[]));
+        openaiMessages.push(...appendToolMedia(normalizeMessages(providerMessages as OpenAIMessageParam[])));
         const modelLc = this.model.toLowerCase();
         const isQwen = modelLc.startsWith('qwen');
         if (isQwen) {

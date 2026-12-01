@@ -1,6 +1,6 @@
 import { assertCanonicalMessages } from './types.js';
 import type { ProviderAdapter } from './types.js';
-import type { AgentMessage, AssistantMessage, } from '@nia-teams/ai/protocol';
+import type { OutboundAgentMessage, AssistantMessage, ResolvedMediaPart, } from '@nia-teams/ai/protocol';
 import { mergeSystemInjectionsIntoFollowingMessage } from './system-injection.js';
 import { renderAiPostContexts } from '@nia-teams/ai/protocol';
 interface OpenAIMessage {
@@ -29,12 +29,13 @@ interface OpenAIMessage {
         };
     }>;
     tool_call_id?: string;
+    resolvedMedia?: ResolvedMediaPart[];
     reasoning_content?: string;
     reasoning_details?: AssistantMessage['reasoningDetails'];
 }
 export class OpenAIAdapter implements ProviderAdapter {
     constructor(private readonly target: 'chat' | 'responses' = 'chat') { }
-    fromStorage(messages: AgentMessage[], _systemPrompt: string, currentModel?: string): unknown[] {
+    fromStorage(messages: OutboundAgentMessage[], _systemPrompt: string, currentModel?: string): unknown[] {
         assertCanonicalMessages(messages);
         const result: OpenAIMessage[] = [];
         const flattened = mergeSystemInjectionsIntoFollowingMessage(messages);
@@ -110,12 +111,16 @@ export class OpenAIAdapter implements ProviderAdapter {
                     result.push({
                         role: 'tool',
                         tool_call_id: msg.toolCallId,
+                        ...(msg.resolvedMedia?.length ? { resolvedMedia: msg.resolvedMedia } : {}),
                         content: [msg.content, renderAiPostContexts(msg.guidance)].filter(Boolean).join('\n\n'),
                     });
                 }
                 else {
                     const toolResultText = `[Tool Result ${msg.toolCallId}]${msg.isError ? ' [Error]' : ''}\n${msg.content}`;
-                    result.push({ role: 'user', content: toolResultText });
+                    result.push({
+                        role: 'user', content: toolResultText,
+                        ...(msg.resolvedMedia?.length ? { resolvedMedia: msg.resolvedMedia } : {}),
+                    });
                 }
             }
         }

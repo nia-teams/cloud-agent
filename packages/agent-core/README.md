@@ -26,6 +26,7 @@ AI coding assistants can load `node_modules/@nia-teams/agent-core/skills/agent-c
   - [Event Types (`StreamEvent`)](#event-types-streamevent)
 - [Tools & Concurrency](#tools--concurrency)
   - [Defining Tools & Custom Events](#defining-tools--custom-events)
+  - [Native Tool Media](#native-tool-media)
   - [Concurrency Order](#concurrency-order)
   - [Dynamic Tool Activation](#dynamic-tool-activation)
 - [Steering & Session Wakeup](#steering--session-wakeup)
@@ -306,6 +307,72 @@ const deployTool: Tool = {
   },
 };
 ```
+
+### Native Tool Media
+
+#### Background
+
+Returning images, audio, video, or PDFs from tools in multi-turn sessions runs into three practical constraints when raw payloads are placed directly into conversation history:
+
+1. **Session storage and memory limits**: Base64 expands payload size by ~33%, quickly hitting document size limits (such as MongoDB's 16 MiB cap) and inflating process memory.
+2. **No single transport fits all models**: Some providers and video endpoints enforce tight base64 size caps (such as 10 MiB) and expect public HTTPS URLs, whereas private files or base64-only upstreams cannot use public URLs.
+3. **Multi-turn replay and model switching**: Media read in earlier turns is replayed on later requests, where the active model may support different modalities or transports.
+
+The runtime decouples storage from wire transport: tools store normalized artifacts in `MediaStore` and persist lightweight `MediaRef` pointers, while the runtime resolves each reference to an HTTPS URL or base64 payload before each request based on `mediaInput`.
+
+#### Configuration & Usage
+
+```ts
+import { readFile } from "node:fs/promises";
+import {
+  AgentRuntime,
+  InMemoryConversationStore,
+  InMemoryMediaStore,
+  type MediaInputConfig,
+  type Tool,
+} from "@nia-teams/agent-core";
+
+const mediaStore = new InMemoryMediaStore();
+let currentMediaInput: MediaInputConfig = { image: "base64", video: "url", pdf: "url" };
+
+const readImageTool: Tool = {
+  name: "read_image",
+  description: "Read a local image and return it to the model",
+  inputSchema: {
+    type: "object",
+    properties: { path: { type: "string" } },
+    required: ["path"],
+  },
+  execute: async (input, ctx) => {
+    if (!ctx.storeMedia) return { content: "MediaStore is not configured.", isError: true };
+    // Run preprocessing (resize, crop, transcode) once before storing
+    const bytes = await readFile(String(input.path));
+    const stored = await ctx.storeMedia({
+      bytes,
+      type: "image",
+      mimeType: "image/png",
+    });
+    if (!stored.ok) return { content: stored.error, isError: true };
+    return { content: `Loaded ${input.path}`, media: [stored.media] };
+  },
+};
+
+const runtime = new AgentRuntime({
+  store: new InMemoryConversationStore(),
+  sessionId: "session-1",
+  mediaStore,
+  // Callback reflects model changes between requests
+  mediaInput: () => currentMediaInput,
+  maxRequestMediaBytes: 20 * 1024 * 1024, // Default 20 MiB (raw bytes for base64 media only)
+});
+```
+
+#### Implementation Notes
+
+- **Preprocess once; do not re-read or re-transcode on every request**: Image resizing/cropping, PDF page extraction, and audio/video transcoding belong in the tool before calling `ctx.storeMedia`. Store the ready-to-send bytes in `MediaStore` so subsequent turns only read the stored artifact instead of touching the original file or transcoding again.
+- **Do not rely on base64 alone, and do not cache base64 in process memory**: Base64-only pipelines hit upstream payload caps on large files or video, while URL-only pipelines cannot serve private files or base64-only providers. A production `MediaStore` (such as MongoDB GridFS, S3/OSS, or local disk) should support both `getBytes` and `getPublicUrl`: encode bytes returned by `getBytes` only for the outgoing request without keeping a global in-memory base64 cache (which can cause OOM), and implement `getPublicUrl` with lazy upload plus persistent URL caching to avoid re-uploading on repeated calls (`getPublicUrl` may be called at tool time and again at request time).
+- **Budgeting and per-request degradation**: Conversation history holds only `MediaRef` pointers. Before each model call, the runtime allocates the raw-byte budget (default 20 MiB, overridden via `maxRequestMediaBytes`) for base64 media from newest to oldest; URL media does not consume this budget. Missing, unsupported, or over-budget media becomes a text note for that request only, without mutating history or aborting the session.
+- **Scope and cleanup**: `InMemoryMediaStore` is process-local, accepts preexisting URLs, and does not upload bytes; use it for local development and tests. Writes include `sessionId` and optional `mediaScope` fields; call `mediaStore.delete(scope)` from the application when retiring the corresponding scope.
 
 ### Concurrency Order
 

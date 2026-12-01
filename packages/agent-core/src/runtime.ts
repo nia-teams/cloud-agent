@@ -2,9 +2,10 @@ import { nanoid } from 'nanoid';
 import { isRateLimitError, rateLimitDelayMs, waitForRateLimit } from './rate-limit-retry.js';
 import { buildTurnStart, buildTurnEnd, buildTurnError, buildThinkingStart, buildThinkingEnd, buildTextDelta, buildToolInputStart, buildToolInputDelta, buildToolCallStart, buildToolCallEnd, buildUsageUpdate, buildInterleaveStart, } from './protocol/event-builders.js';
 import { MalformedToolArgumentsError } from '@nia-teams/ai/protocol';
-import type { AgentMessage, AssistantMessage, ToolMessage, AiPostContext, ToolExecutionResult, EventMessage, LLMChatResponse, ToolDefinition, } from '@nia-teams/ai/protocol';
+import type { AgentMessage, AssistantMessage, ToolMessage, AiPostContext, ToolExecutionResult, EventMessage, LLMChatResponse, ToolDefinition, MediaRef, } from '@nia-teams/ai/protocol';
 import { type AgentEvent, type AgentHooks, type AgentRuntimeConfig, type ExitKind, type ExitState, type HookSlot, type Logger, type RunOptions, type RuntimeState, type RuntimePluginHooks, type RuntimeToolResult, type Tool, type ToolContext, type UsageEntry, NOOP_LOGGER, } from './types.js';
 import { createSubagentTool, isSubagentHandoffSignal, } from './tools/builtin/subagent.js';
+import { DEFAULT_MAX_REQUEST_MEDIA_BYTES, resolveToolMedia, storeToolMedia } from './media.js';
 export const DEFAULT_MAX_LOOP_ITERATIONS = 200;
 const DEFAULT_LLM_CALL_TIMEOUT_MS = 20 * 60 * 1000;
 const DEFAULT_LLM_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
@@ -80,6 +81,9 @@ export class AgentRuntime {
                 throw new Error(`${field} is no longer a core option; pass plugins: createDefaultBuiltinPlugins({...}) instead`);
             }
         }
+        if (cfg.maxRequestMediaBytes !== undefined && (!Number.isSafeInteger(cfg.maxRequestMediaBytes) || cfg.maxRequestMediaBytes < 0)) {
+            throw new RangeError('maxRequestMediaBytes must be a non-negative integer');
+        }
         this.cfg = cfg;
         this.logger = cfg.logger ?? NOOP_LOGGER;
     }
@@ -95,6 +99,9 @@ export class AgentRuntime {
         }
         const turnId = opts.turnId ?? nanoid();
         const sessionId = cfg.sessionId;
+        const { mediaStore } = cfg;
+        const maxMediaBytes = cfg.maxRequestMediaBytes ?? DEFAULT_MAX_REQUEST_MEDIA_BYTES;
+        const currentMediaInput = () => typeof cfg.mediaInput === 'function' ? cfg.mediaInput() : cfg.mediaInput;
         const maxLoopIterations = cfg.maxLoopIterations ?? DEFAULT_MAX_LOOP_ITERATIONS;
         const llmCallTimeoutMs = cfg.llmCallTimeoutMs ?? DEFAULT_LLM_CALL_TIMEOUT_MS;
         const llmIdleTimeoutMs = cfg.llmIdleTimeoutMs ?? DEFAULT_LLM_IDLE_TIMEOUT_MS;
@@ -201,6 +208,9 @@ export class AgentRuntime {
             parentAssistantSnapshot,
             ...(subagentExecutor ? {
                 executeSubagent: (input: Record<string, unknown>) => subagentExecutor!.execute(input, makeToolCtx(toolCallId, parentAssistantSnapshot)),
+            } : {}),
+            ...(mediaStore ? {
+                storeMedia: (input) => storeToolMedia(mediaStore, input, { ...cfg.mediaScope, sessionId }, currentMediaInput, maxMediaBytes),
             } : {}),
             activateTools: (names) => {
                 if (!opts.resolveToolDefinitions) {
@@ -667,6 +677,7 @@ export class AgentRuntime {
                         content: cfg.maxIterationsWrapUpPrompt!, timestamp: new Date(),
                     }]
                     : llmReadyMessages as AgentMessage[];
+                const hasMedia = llmMessages.some(message => message.type === 'tool' && message.media?.length);
                 let thinkingStarted = false;
                 let hasEmittedDelta = false;
                 let callDeadline = createLLMDeadline(llmCallTimeoutMs, llmIdleTimeoutMs);
@@ -690,8 +701,12 @@ export class AgentRuntime {
                     for (let attempt = 0;; attempt++) {
                         try {
                             chatSignal.throwIfAborted();
+                            const outboundMessages = hasMedia
+                                ? await waitForLLMCompletion(resolveToolMedia(llmMessages, mediaStore, currentMediaInput(), maxMediaBytes, chatSignal), chatSignal)
+                                : llmMessages;
+                            chatSignal.throwIfAborted();
                             response = await waitForLLMCompletion(client.chat({
-                                messages: llmMessages,
+                                messages: outboundMessages,
                                 tools: toolDefs.length > 0 ? toolDefs : undefined,
                                 toolChoice: isWrapUpCall ? 'none' : undefined,
                                 systemPrompt: state.systemPrompt,
@@ -1059,11 +1074,13 @@ export class AgentRuntime {
                 const startMs = Date.now();
                 let resultContent = '';
                 let resultGuidance: AiPostContext[] = [];
+                let resultMedia: MediaRef[] | undefined;
                 let isError = false;
                 let sawHandoff = false;
                 if (halt) {
                     resultContent = halt.content;
                     resultGuidance = halt.guidance ?? [];
+                    resultMedia = halt.media;
                     isError = halt.isError ?? false;
                 }
                 else {
@@ -1079,6 +1096,8 @@ export class AgentRuntime {
                         else {
                             resultContent = rawResult.content;
                             resultGuidance = rawResult.guidance ?? [];
+                            resultMedia = rawResult.media;
+                            isError = rawResult.isError ?? false;
                         }
                         if (ctx.aiPostContext?.length) {
                             resultGuidance = [...resultGuidance, ...ctx.aiPostContext];
@@ -1102,6 +1121,7 @@ export class AgentRuntime {
                         toolCallId: tc.id,
                         content: resultContent,
                         ...(resultGuidance.length > 0 ? { guidance: resultGuidance } : {}),
+                        ...(resultMedia?.length ? { media: resultMedia.map(({ type, mediaId, mimeType, sizeBytes }) => ({ type, mediaId, mimeType, sizeBytes })) } : {}),
                         isError,
                         turnId,
                         timestamp: new Date(),

@@ -1,13 +1,40 @@
-import type { ILLMClient, AgentMessage, AssistantMessage, ToolMessage, EventMessage, SystemInjectionMessage, SystemInjectionBlock, LLMChatRequest, LLMChatResponse, LLMToolCall, ToolDefinition, AiPostContext, ToolExecutionResult, } from '@nia-teams/ai/protocol';
+import type { ILLMClient, AgentMessage, AssistantMessage, ToolMessage, EventMessage, SystemInjectionMessage, SystemInjectionBlock, LLMChatRequest, LLMChatResponse, LLMToolCall, ToolDefinition, AiPostContext, ToolExecutionResult, MediaModality, MediaTransport, MediaInputConfig, MediaRef, ResolvedMediaPart, OutboundAgentMessage, } from '@nia-teams/ai/protocol';
 import type { StreamEvent } from './protocol/events.js';
-export type { AgentMessage, AssistantMessage, ToolMessage, EventMessage, SystemInjectionMessage, SystemInjectionBlock, LLMChatRequest, LLMChatResponse, LLMToolCall, ILLMClient, ToolDefinition, AiPostContext, ToolExecutionResult, };
+export type { AgentMessage, AssistantMessage, ToolMessage, EventMessage, SystemInjectionMessage, SystemInjectionBlock, LLMChatRequest, LLMChatResponse, LLMToolCall, ILLMClient, ToolDefinition, AiPostContext, ToolExecutionResult, MediaModality, MediaTransport, MediaInputConfig, MediaRef, ResolvedMediaPart, OutboundAgentMessage, };
 export interface ConversationStore {
     loadAll(): Promise<AgentMessage[]>;
     fetchNew(): Promise<AgentMessage[]>;
     hasNew(): Promise<boolean>;
     persist(messages: AgentMessage[]): Promise<void>;
 }
+export interface MediaScope {
+    sessionId: string;
+    [key: string]: unknown;
+}
+export interface MediaStorePutInput {
+    bytes?: Buffer;
+    publicUrl?: string;
+    mimeType: string;
+    sizeBytes: number;
+    scope: MediaScope;
+}
+export interface MediaStore {
+    put(input: MediaStorePutInput): Promise<string>;
+    getBytes(mediaId: string): Promise<Buffer | null>;
+    /** Return an HTTPS URL, uploading lazily if needed. Repeated calls may refresh it. */
+    getPublicUrl(mediaId: string): Promise<string | null>;
+    delete(scope: MediaScope): Promise<void>;
+}
+export interface StoreMediaInput {
+    bytes?: Buffer;
+    publicUrl?: string;
+    type: MediaModality;
+    mimeType: string;
+    sizeBytes?: number;
+}
+export type StoreMediaResult = { ok: true; media: MediaRef } | { ok: false; error: string };
 export interface ToolContext {
+    storeMedia?: (input: StoreMediaInput) => Promise<StoreMediaResult>;
     executeSubagent?: (input: Record<string, unknown>) => ReturnType<Tool['execute']>;
     metadata: Record<string, unknown>;
     sessionId: string;
@@ -133,6 +160,11 @@ export interface RuntimePlugin {
 export interface AgentRuntimeConfig {
     interleavePlaceholder?: string;
     store: ConversationStore;
+    mediaStore?: MediaStore;
+    mediaInput?: MediaInputConfig | (() => MediaInputConfig | undefined);
+    /** Aggregate raw bytes of base64 media per model request; defaults to 20 MiB. */
+    maxRequestMediaBytes?: number;
+    mediaScope?: Record<string, unknown>;
     sessionId: string;
     usage?: UsageRecorder;
     plugins?: readonly RuntimePlugin[];

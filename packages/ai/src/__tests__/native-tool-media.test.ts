@@ -1,0 +1,134 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AnthropicClient, GeminiClient, OpenAIClient, ResponsesClient } from '../index.js';
+import type { OutboundAgentMessage, ResolvedMediaPart } from '../protocol/index.js';
+
+const uris = {
+    image: ['https://media.example/image.png', 'data:image/png;base64,aGVsbG8='],
+    audio: ['https://media.example/audio.mp3', 'data:audio/wav;base64,aGVsbG8='],
+    video: ['https://media.example/video.mp4', 'data:video/mp4;base64,aGVsbG8='],
+    pdf: ['https://media.example/file.pdf', 'data:application/pdf;base64,aGVsbG8='],
+};
+const timestamp = new Date(0);
+const options = { apiKey: 'test', baseURL: 'https://api.example/v1', model: 'test-model' };
+const tool = (toolCallId: string, resolvedMedia: ResolvedMediaPart[]): OutboundAgentMessage => ({
+    type: 'tool', toolCallId, content: `Result ${toolCallId}`, timestamp, resolvedMedia,
+});
+function batch(first: ResolvedMediaPart[], second: ResolvedMediaPart[]): OutboundAgentMessage[] {
+    return [
+        { type: 'assistant', content: null, timestamp, toolCalls: ['a', 'b'].map(id => ({ id, name: 'read', arguments: '{}' })) },
+        tool('a', first), tool('b', second),
+        { type: 'event', eventType: 'user', content: 'Next', timestamp },
+    ];
+}
+function capture(reply: object) {
+    const bodies: Array<{ messages: unknown[]; input: unknown[] }> = [];
+    const fetch = vi.fn(async (_input: unknown, init?: RequestInit) => {
+        bodies.push(JSON.parse(init!.body as string));
+        return Response.json(reply);
+    });
+    vi.stubGlobal('fetch', fetch);
+    return { bodies, fetch };
+}
+afterEach(() => vi.unstubAllGlobals());
+
+describe('native tool-result wire serialization', () => {
+    it.each(['test-model', 'qwen-test'])('batches OpenAI Chat Completions media after all tool results (%s)', async (model) => {
+        const { bodies } = capture({ choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] });
+        const messages = batch([{ type: 'image', url: uris.image[0] }, { type: 'audio', url: uris.audio[0] }, { type: 'video', url: uris.video[0] }],
+            [{ type: 'image', url: uris.image[1] }, { type: 'audio', url: uris.audio[1] }, { type: 'video', url: uris.video[1] }]);
+        const original = structuredClone(messages);
+        await new OpenAIClient({ ...options, model }).chat({ messages });
+        expect(messages).toEqual(original);
+        expect(bodies[0].messages.slice(1, 4)).toEqual([
+            { role: 'tool', tool_call_id: 'a', content: 'Result a' },
+            { role: 'tool', tool_call_id: 'b', content: 'Result b' },
+            { role: 'user', content: [
+                { type: 'image_url', image_url: { url: uris.image[0] } },
+                { type: 'input_audio', input_audio: { data: uris.audio[0], format: 'mp3' } },
+                { type: 'video_url', video_url: { url: uris.video[0] } },
+                { type: 'image_url', image_url: { url: uris.image[1] } },
+                { type: 'input_audio', input_audio: { data: 'aGVsbG8=', format: 'wav' } },
+                { type: 'video_url', video_url: { url: uris.video[1] } },
+            ] },
+        ]);
+        expect(bodies[0].messages).toHaveLength(5);
+    });
+    it.each(uris.pdf)('rejects PDF before sending OpenAI Chat Completions requests (%s)', async (url) => {
+        const { fetch } = capture({});
+        await expect(new OpenAIClient(options).chat({ messages: batch([{ type: 'pdf', url }], []) }))
+            .rejects.toThrow('OpenAI Chat Completions does not support pdf media in tool results');
+        expect(fetch).not.toHaveBeenCalled();
+    });
+    it('inlines Responses image, audio, and PDF, and queues paired video messages after the batch', async () => {
+        const { bodies } = capture({ id: 'response', status: 'completed', output: [] });
+        const modalities = ['image', 'audio', 'video', 'pdf'] as const;
+        const parts = (index: number) => modalities.map(type => ({ type, url: uris[type][index] }));
+        await new ResponsesClient(options).chat({ messages: batch(parts(0), parts(1)) });
+        expect(bodies[0].input.slice(2)).toEqual([
+            { type: 'function_call_output', call_id: 'a', output: [
+                { type: 'input_text', text: 'Result a' },
+                { type: 'input_image', image_url: uris.image[0] },
+                { type: 'input_audio', audio_url: uris.audio[0] },
+                { type: 'input_file', file_url: uris.pdf[0] },
+            ] },
+            { type: 'function_call_output', call_id: 'b', output: [
+                { type: 'input_text', text: 'Result b' },
+                { type: 'input_image', image_url: uris.image[1] },
+                { type: 'input_audio', data: 'aGVsbG8=', format: 'wav' },
+                { type: 'input_file', filename: 'document.pdf', file_data: uris.pdf[1] },
+            ] },
+            { type: 'message', role: 'user', content: [{ type: 'input_video', video_url: uris.video[0] }] },
+            { type: 'message', role: 'user', content: [{ type: 'input_video', video_url: uris.video[1] }] },
+            { type: 'message', role: 'user', content: 'Next' },
+        ]);
+    });
+    it('preserves a string Responses output for video-only results', async () => {
+        const { bodies } = capture({ id: 'response', status: 'completed', output: [] });
+        await new ResponsesClient(options).chat({ messages: batch([{ type: 'video', url: uris.video[0] }], []) });
+        expect(bodies[0].input.slice(2, 5)).toEqual([
+            { type: 'function_call_output', call_id: 'a', output: 'Result a' },
+            { type: 'function_call_output', call_id: 'b', output: 'Result b' },
+            { type: 'message', role: 'user', content: [{ type: 'input_video', video_url: uris.video[0] }] },
+        ]);
+    });
+    it('keeps Anthropic image and PDF blocks inside their respective parallel tool results', async () => {
+        const { bodies } = capture({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: {} });
+        const parts = (i: number): ResolvedMediaPart[] => [{ type: 'image', url: uris.image[i] }, { type: 'pdf', url: uris.pdf[i] }];
+        await new AnthropicClient(options).chat({ messages: batch(parts(0), parts(1)) });
+        expect(bodies[0].messages[1]).toEqual({ role: 'user', content: [
+            { type: 'tool_result', tool_use_id: 'a', content: [
+                { type: 'text', text: 'Result a' },
+                { type: 'image', source: { type: 'url', url: uris.image[0] } },
+                { type: 'document', source: { type: 'url', url: uris.pdf[0] } },
+            ] },
+            { type: 'tool_result', tool_use_id: 'b', content: [
+                { type: 'text', text: 'Result b' },
+                { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' } },
+                { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'aGVsbG8=' } },
+            ] },
+            { type: 'text', text: 'Next' },
+        ] });
+    });
+    it.each((['audio', 'video'] as const).flatMap(type => uris[type].map(url => ({ type, url }))))('rejects unsupported Anthropic $type ($url)', async (part) => {
+        const { fetch } = capture({});
+        await expect(new AnthropicClient(options).chat({ messages: batch([], [part]) }))
+            .rejects.toThrow(`Anthropic does not support ${part.type} media in tool results`);
+        expect(fetch).not.toHaveBeenCalled();
+    });
+    it('rejects native Gemini tool media explicitly', async () => {
+        const { fetch } = capture({});
+        await expect(new GeminiClient(options).chat({ messages: batch([{ type: 'image', url: uris.image[0] }], []) }))
+            .rejects.toThrow('Gemini does not support image media in tool results');
+        expect(fetch).not.toHaveBeenCalled();
+    });
+    it.each([
+        'data:application/pdf,invalid',
+        'data:application/pdf;base64,',
+        'data:application/pdf;base64,aGVsbG8',
+    ])('rejects a malformed Responses data URI (%s)', async (url) => {
+        const { fetch } = capture({});
+        await expect(new ResponsesClient(options).chat({ messages: batch([{ type: 'pdf', url }], []) }))
+            .rejects.toThrow('Resolved media requires an HTTPS URL or a base64 data URI');
+        expect(fetch).not.toHaveBeenCalled();
+    });
+});

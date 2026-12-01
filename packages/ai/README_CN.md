@@ -21,6 +21,7 @@ AI 编程助手可加载 `node_modules/@nia-teams/ai/skills/ai/SKILL.md`（[`ski
   - [2. OpenAI Chat Completions（`openai-completions`）](#2-openai-chat-completionsopenai-completions)
   - [3. OpenAI Responses（`openai-responses`）](#3-openai-responsesopenai-responses)
   - [4. Google Gemini GenerateContent（`gemini`）](#4-google-gemini-generatecontentgemini)
+- [工具返回原生媒体](#工具返回原生媒体)
 - [三层 Fallback（`withFallback`）](#三层-fallbackwithfallback)
 - [推理状态回传与跨协议切换](#推理状态回传与跨协议切换)
 - [工具参数修复与按需加载](#工具参数修复与按需加载)
@@ -186,6 +187,19 @@ const gemini = new GeminiClient({
 ```
 
 ---
+
+## 工具返回原生媒体
+
+`LLMChatRequest` 接收 `OutboundAgentMessage[]`，其中工具结果可以携带 `resolvedMedia`。每项可使用 HTTPS URL 或 base64 数据 URI。持久化的 `ToolMessage.media` 只包含 `MediaRef` 引用；为 `AgentRuntime` 配置 `MediaStore` 即可自动解析。
+
+| 协议 | 工具结果中的原生媒体 |
+| --- | --- |
+| OpenAI Chat Completions | 图像、音频和视频合并到每批工具结果之后的一条用户消息；工具内容仍为纯文本。 |
+| OpenAI Responses | 图像、音频和 PDF 放入 `function_call_output`；视频放在并行输出之后的用户消息中。 |
+| Anthropic Messages | 图像和 PDF 放入 `tool_result.content`。 |
+| Gemini GenerateContent | 工具结果暂不支持原生媒体。 |
+
+不支持的媒体类型会明确报错。base64 音频输入须为 MP3 或 WAV；具体支持情况还取决于所配置的模型和端点。
 
 ## 三层 Fallback（`withFallback`）
 

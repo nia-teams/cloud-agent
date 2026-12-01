@@ -1,23 +1,24 @@
 import { assertCanonicalMessages } from './types.js';
 import type { ProviderAdapter, AdapterCapabilities } from './types.js';
-import type { AgentMessage, } from '@nia-teams/ai/protocol';
+import type { OutboundAgentMessage, ResolvedMediaPart, } from '@nia-teams/ai/protocol';
 import { mergeSystemInjectionsIntoFollowingMessage } from './system-injection.js';
 import { renderAiPostContexts } from '@nia-teams/ai/protocol';
+import { parseMediaUrl, unsupportedMedia } from './media.js';
+type MediaBlock = {
+    type: 'image' | 'document';
+    source: ReturnType<typeof parseMediaUrl>;
+};
+type TextBlock = { type: 'text'; text: string };
+function toolMediaBlock(part: ResolvedMediaPart): MediaBlock {
+    if (part.type !== 'image' && part.type !== 'pdf')
+        throw unsupportedMedia('Anthropic', part.type);
+    return { type: part.type === 'pdf' ? 'document' : 'image', source: parseMediaUrl(part.url) };
+}
 interface AnthropicMessage {
     role: 'user' | 'assistant' | 'system';
     content: string | AnthropicContentBlock[];
 }
-type AnthropicContentBlock = {
-    type: 'image' | 'document';
-    source: {
-        type: 'base64';
-        media_type: string;
-        data: string;
-    };
-} | {
-    type: 'text';
-    text: string;
-} | {
+type AnthropicContentBlock = MediaBlock | TextBlock | {
     type: 'thinking';
     thinking: string;
     signature?: string;
@@ -29,7 +30,7 @@ type AnthropicContentBlock = {
 } | {
     type: 'tool_result';
     tool_use_id: string;
-    content: string;
+    content: string | Array<TextBlock | MediaBlock>;
     is_error?: boolean;
 };
 type MidConversationSystemBlock = {
@@ -49,7 +50,7 @@ type MidConversationSystemBlock = {
     };
 };
 export class AnthropicAdapter implements ProviderAdapter {
-    fromStorage(messages: AgentMessage[], _systemPrompt: string, currentModel?: string, capabilities?: AdapterCapabilities): unknown[] {
+    fromStorage(messages: OutboundAgentMessage[], _systemPrompt: string, currentModel?: string, capabilities?: AdapterCapabilities): unknown[] {
         assertCanonicalMessages(messages);
         const supportsNative = capabilities?.supportsMidConversationTools === true;
         const sourceMessages = supportsNative
@@ -96,13 +97,17 @@ export class AnthropicAdapter implements ProviderAdapter {
                 entry = { role: 'assistant', content };
             }
             else if (msg.type === 'tool') {
+                const text = [msg.content, renderAiPostContexts(msg.guidance)].filter(Boolean).join('\n\n');
                 entry = {
                     role: 'user',
                     content: [
                         {
                             type: 'tool_result',
                             tool_use_id: msg.toolCallId,
-                            content: [msg.content, renderAiPostContexts(msg.guidance)].filter(Boolean).join('\n\n'),
+                            content: msg.resolvedMedia?.length ? [
+                                ...(text ? [{ type: 'text' as const, text }] : []),
+                                ...msg.resolvedMedia.map(toolMediaBlock),
+                            ] : text,
                             is_error: msg.isError || undefined,
                         },
                     ],
