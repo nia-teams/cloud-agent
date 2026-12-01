@@ -1,4 +1,4 @@
-import type { AgentMessage, Logger } from '../types.js';
+import type { AgentMessage, EventMessage, Logger, ToolMessage } from '../types.js';
 import { NOOP_LOGGER } from '../types.js';
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
@@ -63,7 +63,8 @@ function findPruneCutoff(messages: readonly AgentMessage[], keepLast: number): n
     }
     return null;
 }
-function isToolResult(msg: AgentMessage): boolean {
+type ToolResultMessage = ToolMessage | (EventMessage & { eventType: 'tool.result' });
+function isToolResult(msg: AgentMessage): msg is ToolResultMessage {
     return msg.type === 'tool' || (msg.type === 'event' && msg.eventType === 'tool.result');
 }
 const TOOL_RESULT_HEADER_RE = /^\[Tool Result\] toolCallId=(\S+) isError=(?:true|false)/;
@@ -97,18 +98,15 @@ function hardClearContent(content: string): string {
     const header = headerEndsAt === -1 ? content : content.slice(0, headerEndsAt);
     return `${header}\n${HARD_CLEAR_PLACEHOLDER}`;
 }
-function applyLevel(msg: AgentMessage, level: PruneLevel): AgentMessage {
-    if (level === 'hard') {
-        const cleared = hardClearContent(msg.content ?? '');
-        if (msg.content === cleared)
-            return msg;
-        return { ...msg, content: cleared } as AgentMessage;
-    }
-    const content = msg.content ?? '';
-    const trimmed = softTrimContent(content);
-    if (trimmed === content)
+function withPrunedContent(msg: AgentMessage, content: string): AgentMessage {
+    if (!isToolResult(msg) || (msg.content === content && !('media' in msg)))
         return msg;
-    return { ...msg, content: trimmed } as AgentMessage;
+    const { media: _, ...rest } = msg;
+    return { ...rest, content };
+}
+function applyLevel(msg: ToolResultMessage, level: PruneLevel): AgentMessage {
+    const content = msg.content ?? '';
+    return withPrunedContent(msg, level === 'hard' ? hardClearContent(content) : softTrimContent(content));
 }
 const MODEL_CONTEXT_WINDOW: Record<string, number> = {
     'deepseek-v4-pro': 1048576,
@@ -251,7 +249,7 @@ export class ContextPruner {
             const content = msg.content ?? '';
             const trimmed = softTrimContent(content);
             if (trimmed !== content) {
-                result[i] = { ...msg, content: trimmed } as AgentMessage;
+                result[i] = withPrunedContent(msg, trimmed);
                 totalChars += estimateWeightedChars(trimmed) - estimateWeightedChars(content);
                 const id = stableId(msg);
                 if (id && levelRank(levels.get(id)) < levelRank('soft'))
@@ -273,7 +271,7 @@ export class ContextPruner {
             const oldChars = estimateWeightedChars(oldContent);
             const id = stableId(msg);
             const cleared = hardClearContent(oldContent);
-            result[i] = { ...msg, content: cleared } as AgentMessage;
+            result[i] = withPrunedContent(msg, cleared);
             totalChars += estimateWeightedChars(cleared) - oldChars;
             ratio = totalChars / charWindow;
             if (id)

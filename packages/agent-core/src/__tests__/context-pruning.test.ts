@@ -2,8 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ContextPruner, lookupContextWindow, createContextPruningPlugin } from '../builtins/context-pruning.js';
 import { AgentRuntime } from '../index.js';
 import { MemoryStore, MockLLMClient, userEvent } from './fixtures.js';
-import type { AgentMessage } from '../protocol/llm-protocol.js';
-function bigToolMsg(toolCallId: string, contentLen: number): AgentMessage {
+import type { AgentMessage, EventMessage, MediaRef, ToolMessage } from '../protocol/llm-protocol.js';
+function bigToolMsg(toolCallId: string, contentLen: number): ToolMessage {
     return {
         type: 'tool',
         toolCallId,
@@ -15,7 +15,7 @@ function bigToolMsg(toolCallId: string, contentLen: number): AgentMessage {
 function assistantMsg(content: string): AgentMessage {
     return { type: 'assistant', content, timestamp: new Date() };
 }
-function bigEventMsg(toolCallId: string, contentLen: number, isError = false): AgentMessage {
+function bigEventMsg(toolCallId: string, contentLen: number, isError = false): EventMessage {
     return {
         type: 'event',
         eventType: 'tool.result',
@@ -214,6 +214,32 @@ describe('ContextPruner', () => {
             type: 'tool';
         }>;
         expect(latest.content.length).toBe(80000);
+    });
+    it.each([
+        { phase: 'soft-trims', oldContentLength: 80000, contextWindow: 100000, marker: '[Tool result trimmed:' },
+        { phase: 'hard-clears', oldContentLength: 100, contextWindow: 10000, marker: '[Old tool result content cleared]' },
+    ])('drops media only from tool results it $phase, including on cached replay', ({ oldContentLength, contextWindow, marker }) => {
+        const pruner = new ContextPruner();
+        const media: MediaRef[] = [{ type: 'image', mediaId: 'fixture-image', mimeType: 'image/png', sizeBytes: 100 }];
+        const oldTool = { ...bigToolMsg('old-tool', oldContentLength), media };
+        const oldEvent = { ...bigEventMsg('old-event', oldContentLength), media };
+        const recentTool = { ...bigToolMsg('recent-tool', 25000), media };
+        const recentEvent = { ...bigEventMsg('recent-event', 100), media };
+        const history = [oldTool, oldEvent, bigToolMsg('other-old-tool', 60000),
+            assistantMsg('a'), recentTool, recentEvent, assistantMsg('b'), assistantMsg('c')];
+
+        const first = pruner.prune(history, contextWindow, 'media');
+        const replay = pruner.prune(history.map(msg => ({ ...msg })), contextWindow, 'media');
+        for (const result of [first, replay]) {
+            for (const msg of result.slice(0, 2)) {
+                expect(msg.content).toContain(marker);
+                expect(msg).not.toHaveProperty('media');
+            }
+            expect(result[4]).toEqual(recentTool);
+            expect(result[5]).toEqual(recentEvent);
+        }
+        expect(oldTool.media).toBe(media);
+        expect(oldEvent.media).toBe(media);
     });
     it('respects custom softTrimRatio (0.3) — kicks in earlier', () => {
         const msgs: AgentMessage[] = [
