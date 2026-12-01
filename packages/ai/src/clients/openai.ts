@@ -1,5 +1,5 @@
 import { OpenAIAdapter } from '../adapters/openai.js';
-import { audioFormat, parseMediaUrl, unsupportedMedia } from '../adapters/media.js';
+import { chatCompletionsAudioFormat, parseMediaUrl, unsupportedMedia } from '../adapters/media.js';
 import type { ResolvedMediaPart } from '../protocol/types.js';
 import { MalformedToolArgumentsError, type UpstreamRequestMeta } from '../malformed-tool-arguments.js';
 export { MalformedToolArgumentsError, type UpstreamRequestMeta } from '../malformed-tool-arguments.js';
@@ -296,7 +296,7 @@ function mediaBlock(part: ResolvedMediaPart): OpenAIMediaBlock {
             // Compatible URL endpoints use the audio URL as data with an MP3 format marker.
             input_audio: source.type === 'url'
                 ? { data: source.url, format: 'mp3' }
-                : { data: source.data, format: audioFormat(source.media_type) },
+                : { data: source.data, format: chatCompletionsAudioFormat(source.media_type) },
         };
     }
 }

@@ -1,5 +1,5 @@
 import { OpenAIAdapter } from '../adapters/openai.js';
-import { audioFormat, parseMediaUrl } from '../adapters/media.js';
+import { parseMediaUrl, responsesAudioFormat, type ResponsesAudioFormat } from '../adapters/media.js';
 import type { ResolvedMediaPart } from '../protocol/types.js';
 import { _iterSSEMessages } from 'openai/streaming';
 import type { Dispatcher } from 'undici';
@@ -27,7 +27,7 @@ export type ResponsesInputContentPart = {
 } | {
     type: 'input_audio';
     data: string;
-    format: 'mp3' | 'wav';
+    format: ResponsesAudioFormat;
 };
 type ResponsesVideoPart = { type: 'input_video'; video_url: string };
 export interface ResponsesMessageInput {
@@ -67,7 +67,7 @@ function mediaBlock(part: ResolvedMediaPart): ResponsesInputContentPart | Respon
         case 'video': return { type: 'input_video', video_url: part.url };
         case 'audio': return source.type === 'url'
             ? { type: 'input_audio', audio_url: source.url }
-            : { type: 'input_audio', data: source.data, format: audioFormat(source.media_type) };
+            : { type: 'input_audio', data: source.data, format: responsesAudioFormat(source.media_type) };
         case 'pdf': return source.type === 'url'
             ? { type: 'input_file', file_url: source.url }
             : { type: 'input_file', filename: 'document.pdf', file_data: part.url };

@@ -14,7 +14,8 @@ for (const [pkg, workspace] of [[ai, 'packages/ai'], [core, 'packages/agent-core
  assert.equal(pkg.version, lock.packages[workspace].version); assert.equal(pkg.license, 'MIT'); assert.equal(pkg.type, 'module'); assert.equal(pkg.engines.node, '>=20');
  for (const entry of ['dist', 'skills', 'README.md', 'README_CN.md', 'LICENSE']) assert(pkg.files.includes(entry));
 }
-assert.equal(core.dependencies['@nia-teams/ai'], `^${ai.version}`);
+const tree = JSON.parse(execFileSync('npm', ['ls', ai.name, '--workspace', core.name, '--depth=0', '--json'], { cwd: root, encoding: 'utf8' }));
+assert.equal(tree.dependencies?.[core.name]?.dependencies?.[ai.name]?.version, ai.version);
 assert.equal(core.dependencies['@nia-teams/ai'], lock.packages['packages/agent-core'].dependencies['@nia-teams/ai']);
 const driverNames = ['mongo' + 'db', 'io' + 'redis', 'fast' + 'ify'];
 for (const [name, pkg] of Object.entries(lock.packages)) {

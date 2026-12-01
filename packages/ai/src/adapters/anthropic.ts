@@ -4,20 +4,25 @@ import type { OutboundAgentMessage, ResolvedMediaPart, } from '@nia-teams/ai/pro
 import { mergeSystemInjectionsIntoFollowingMessage } from './system-injection.js';
 import { renderAiPostContexts } from '@nia-teams/ai/protocol';
 import { parseMediaUrl, unsupportedMedia } from './media.js';
-type MediaBlock = {
-    type: 'image' | 'document';
-    source: ReturnType<typeof parseMediaUrl>;
-};
+type MediaSource = ReturnType<typeof parseMediaUrl>;
+type ImageBlock = { type: 'image'; source: MediaSource };
+type DocumentBlock = { type: 'document'; source: MediaSource };
+type MediaBlock = ImageBlock | DocumentBlock;
 type TextBlock = { type: 'text'; text: string };
+type ToolResultBlock = {
+    type: 'tool_result';
+    tool_use_id: string;
+    content: string | Array<TextBlock | ImageBlock>;
+    is_error?: boolean;
+};
 function mediaBlock(part: ResolvedMediaPart): MediaBlock {
     if (part.type !== 'image' && part.type !== 'pdf')
         throw unsupportedMedia('Anthropic', part.type);
     return { type: part.type === 'pdf' ? 'document' : 'image', source: parseMediaUrl(part.url) };
 }
-interface AnthropicMessage {
-    role: 'user' | 'assistant' | 'system';
-    content: string | AnthropicContentBlock[];
-}
+type AnthropicMessage =
+    | { role: 'user' | 'assistant'; content: AnthropicContentBlock[] }
+    | { role: 'system'; content: MidConversationSystemBlock[] };
 type AnthropicContentBlock = MediaBlock | TextBlock | {
     type: 'thinking';
     thinking: string;
@@ -27,12 +32,7 @@ type AnthropicContentBlock = MediaBlock | TextBlock | {
     id: string;
     name: string;
     input: unknown;
-} | {
-    type: 'tool_result';
-    tool_use_id: string;
-    content: string | Array<TextBlock | MediaBlock>;
-    is_error?: boolean;
-};
+} | ToolResultBlock;
 type MidConversationSystemBlock = {
     type: 'text';
     text: string;
@@ -57,15 +57,29 @@ export class AnthropicAdapter implements ProviderAdapter {
             ? messages
             : mergeSystemInjectionsIntoFollowingMessage(messages);
         const result: AnthropicMessage[] = [];
+        const toolResults: ToolResultBlock[] = [];
+        const toolDocuments: DocumentBlock[] = [];
+        const eventBlocks: AnthropicContentBlock[] = [];
+        const flushUser = () => {
+            if (!toolResults.length && !eventBlocks.length)
+                return;
+            // Keep the tool_result prefix contiguous, with tool PDFs as sibling blocks.
+            result.push({ role: 'user', content: [...toolResults, ...toolDocuments, ...eventBlocks] });
+            toolResults.length = 0;
+            toolDocuments.length = 0;
+            eventBlocks.length = 0;
+        };
         for (const msg of sourceMessages) {
-            let entry: AnthropicMessage;
             if (msg.type === 'event') {
                 const text = [msg.content, renderAiPostContexts(msg.context)].filter(Boolean).join('\n\n');
-                entry = { role: 'user', content: [
-                        ...(msg.attachments ?? []).map((a): AnthropicContentBlock => ({ type: a.type, source: { type: 'base64', media_type: a.mediaType, data: a.data } })),
-                        ...(text || !msg.resolvedMedia?.length ? [{ type: 'text' as const, text }] : []),
-                        ...(msg.resolvedMedia ?? []).map(mediaBlock),
-                    ] };
+                for (const a of msg.attachments ?? []) {
+                    eventBlocks.push({ type: a.type, source: { type: 'base64', media_type: a.mediaType, data: a.data } });
+                }
+                if (text || !msg.resolvedMedia?.length)
+                    eventBlocks.push({ type: 'text', text });
+                for (const part of msg.resolvedMedia ?? []) {
+                    eventBlocks.push(mediaBlock(part));
+                }
             }
             else if (msg.type === 'assistant') {
                 const content: AnthropicContentBlock[] = [];
@@ -96,24 +110,29 @@ export class AnthropicAdapter implements ProviderAdapter {
                 }
                 if (content.length === 0)
                     continue;
-                entry = { role: 'assistant', content };
+                flushUser();
+                const prev = result[result.length - 1];
+                if (prev?.role === 'assistant')
+                    prev.content.push(...content);
+                else
+                    result.push({ role: 'assistant', content });
             }
             else if (msg.type === 'tool') {
                 const text = [msg.content, renderAiPostContexts(msg.guidance)].filter(Boolean).join('\n\n');
-                entry = {
-                    role: 'user',
-                    content: [
-                        {
-                            type: 'tool_result',
-                            tool_use_id: msg.toolCallId,
-                            content: msg.resolvedMedia?.length ? [
-                                ...(text ? [{ type: 'text' as const, text }] : []),
-                                ...msg.resolvedMedia.map(mediaBlock),
-                            ] : text,
-                            is_error: msg.isError || undefined,
-                        },
-                    ],
-                };
+                const images: ImageBlock[] = [];
+                for (const part of msg.resolvedMedia ?? []) {
+                    const block = mediaBlock(part);
+                    if (block.type === 'document')
+                        toolDocuments.push(block);
+                    else
+                        images.push(block);
+                }
+                toolResults.push({
+                    type: 'tool_result',
+                    tool_use_id: msg.toolCallId,
+                    content: images.length ? [...(text ? [{ type: 'text' as const, text }] : []), ...images] : text,
+                    is_error: msg.isError || undefined,
+                });
             }
             else if (msg.type === 'system_injection') {
                 const blocks: MidConversationSystemBlock[] = [];
@@ -141,26 +160,11 @@ export class AnthropicAdapter implements ProviderAdapter {
                 }
                 if (blocks.length === 0)
                     continue;
-                result.push({ role: 'system', content: blocks as unknown as AnthropicContentBlock[] });
-                continue;
-            }
-            else {
-                continue;
-            }
-            const prev = result[result.length - 1];
-            if (prev && prev.role === entry.role) {
-                const prevBlocks = Array.isArray(prev.content)
-                    ? prev.content
-                    : [{ type: 'text' as const, text: prev.content }];
-                const entryBlocks = Array.isArray(entry.content)
-                    ? entry.content
-                    : [{ type: 'text' as const, text: entry.content }];
-                prev.content = [...prevBlocks, ...entryBlocks];
-            }
-            else {
-                result.push(entry);
+                flushUser();
+                result.push({ role: 'system', content: blocks });
             }
         }
+        flushUser();
         return result;
     }
 }

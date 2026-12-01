@@ -53,6 +53,15 @@ describe('native tool-result wire serialization', () => {
         ]);
         expect(bodies[0].messages).toHaveLength(5);
     });
+    it.each(['tool', 'event'] as const)('rejects OGG base64 audio on Chat Completions %s messages', async (type) => {
+        const { fetch } = capture({});
+        const resolvedMedia: ResolvedMediaPart[] = [{ type: 'audio', url: 'data:audio/ogg;base64,aGVsbG8=' }];
+        const messages: OutboundAgentMessage[] = type === 'tool' ? batch(resolvedMedia, []) : [
+            { type: 'event', eventType: 'user', content: 'Listen', timestamp, resolvedMedia },
+        ];
+        await expect(new OpenAIClient(options).chat({ messages })).rejects.toThrow('Native input audio requires MP3 or WAV');
+        expect(fetch).not.toHaveBeenCalled();
+    });
     it.each(uris.pdf)('rejects PDF before sending OpenAI Chat Completions requests (%s)', async (url) => {
         const { fetch } = capture({});
         await expect(new OpenAIClient(options).chat({ messages: batch([{ type: 'pdf', url }], []) }))
@@ -82,6 +91,30 @@ describe('native tool-result wire serialization', () => {
             { type: 'message', role: 'user', content: 'Next' },
         ]);
     });
+    it.each([
+        ['audio/ogg', 'ogg'],
+        ['audio/mp4', 'm4a'],
+        ['audio/x-m4a', 'm4a'],
+        ['audio/m4a', 'm4a'],
+        ['audio/webm', 'webm'],
+        ['audio/mpeg', 'mp3'],
+        ['audio/wav', 'wav'],
+        ['audio/x-wav', 'wav'],
+        ['audio/flac', 'flac'],
+        ['audio/aac', 'aac'],
+    ])('maps Responses %s base64 audio to %s in tool outputs and user input', async (mimeType, format) => {
+        const { bodies } = capture({ id: 'response', status: 'completed', output: [] });
+        const audio: ResolvedMediaPart = { type: 'audio', url: `data:${mimeType};base64,aGVsbG8=` };
+        const messages = batch([audio], []);
+        messages[3] = { type: 'event', eventType: 'user', content: 'Listen', timestamp, resolvedMedia: [audio] };
+        await new ResponsesClient(options).chat({ messages });
+        const expectedAudio = { type: 'input_audio', data: 'aGVsbG8=', format };
+        expect(bodies[0].input.slice(2)).toEqual([
+            { type: 'function_call_output', call_id: 'a', output: [{ type: 'input_text', text: 'Result a' }, expectedAudio] },
+            { type: 'function_call_output', call_id: 'b', output: 'Result b' },
+            { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Listen' }, expectedAudio] },
+        ]);
+    });
     it('preserves a string Responses output for video-only results', async () => {
         const { bodies } = capture({ id: 'response', status: 'completed', output: [] });
         await new ResponsesClient(options).chat({ messages: batch([{ type: 'video', url: uris.video[0] }], []) });
@@ -91,23 +124,46 @@ describe('native tool-result wire serialization', () => {
             { type: 'message', role: 'user', content: [{ type: 'input_video', video_url: uris.video[0] }] },
         ]);
     });
-    it('keeps Anthropic image and PDF blocks inside their respective parallel tool results', async () => {
+    it('places a single Anthropic tool PDF beside its tool result without changing the text content', async () => {
+        const { bodies } = capture({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: {} });
+        const messages: OutboundAgentMessage[] = [
+            { type: 'assistant', content: null, timestamp, toolCalls: [{ id: 'a', name: 'read', arguments: '{}' }] },
+            tool('a', [{ type: 'pdf', url: uris.pdf[1] }]),
+        ];
+        await new AnthropicClient(options).chat({ messages });
+        expect(bodies[0].messages.slice(1)).toEqual([{ role: 'user', content: [
+            { type: 'tool_result', tool_use_id: 'a', content: 'Result a' },
+            { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'aGVsbG8=' } },
+        ] }]);
+    });
+    it.each([false, true])('places Anthropic PDFs after all parallel tool results and keeps images nested (interleaved event: %s)', async (withEvent) => {
         const { bodies } = capture({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: {} });
         const parts = (i: number): ResolvedMediaPart[] => [{ type: 'image', url: uris.image[i] }, { type: 'pdf', url: uris.pdf[i] }];
-        await new AnthropicClient(options).chat({ messages: batch(parts(0), parts(1)) });
-        expect(bodies[0].messages[1]).toEqual({ role: 'user', content: [
+        const messages = batch(parts(0), parts(1));
+        if (withEvent) {
+            messages.splice(2, 0, {
+                type: 'event', eventType: 'tool.result', content: 'Interleaved', timestamp,
+                resolvedMedia: [{ type: 'pdf', url: 'https://media.example/event.pdf' }],
+            });
+        }
+        await new AnthropicClient(options).chat({ messages });
+        expect(bodies[0].messages.slice(1)).toEqual([{ role: 'user', content: [
             { type: 'tool_result', tool_use_id: 'a', content: [
                 { type: 'text', text: 'Result a' },
                 { type: 'image', source: { type: 'url', url: uris.image[0] } },
-                { type: 'document', source: { type: 'url', url: uris.pdf[0] } },
             ] },
             { type: 'tool_result', tool_use_id: 'b', content: [
                 { type: 'text', text: 'Result b' },
                 { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' } },
-                { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'aGVsbG8=' } },
             ] },
+            { type: 'document', source: { type: 'url', url: uris.pdf[0] } },
+            { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'aGVsbG8=' } },
+            ...(withEvent ? [
+                { type: 'text', text: 'Interleaved' },
+                { type: 'document', source: { type: 'url', url: 'https://media.example/event.pdf' } },
+            ] : []),
             { type: 'text', text: 'Next' },
-        ] });
+        ] }]);
     });
     it.each((['audio', 'video'] as const).flatMap(type => uris[type].map(url => ({ type, url }))))('rejects unsupported Anthropic $type ($url)', async (part) => {
         const { fetch } = capture({});

@@ -196,10 +196,10 @@ const gemini = new GeminiClient({
 | --- | --- |
 | OpenAI Chat Completions | 图像、音频和视频合并到每批工具结果之后的一条用户消息；工具内容仍为纯文本。 |
 | OpenAI Responses | 图像、音频和 PDF 放入 `function_call_output`；视频放在并行输出之后的用户消息中。 |
-| Anthropic Messages | 图像和 PDF 放入 `tool_result.content`。 |
+| Anthropic Messages | 图像放入 `tool_result.content`；PDF 作为同一条用户消息中的 `document` 块，紧跟在所有 `tool_result` 块之后。 |
 | Gemini GenerateContent | 工具结果暂不支持原生媒体。 |
 
-不支持的媒体类型会明确报错。base64 音频输入须为 MP3 或 WAV；具体支持情况还取决于所配置的模型和端点。
+不支持的媒体类型会明确报错。对于 base64 音频，Chat Completions 支持 MP3 和 WAV；Responses 的工具输出与用户消息还支持 OGG、M4A、WebM、FLAC 和 AAC。具体支持情况还取决于所配置的模型和端点。
 
 ## 三层 Fallback（`withFallback`）
 

@@ -196,10 +196,10 @@ const gemini = new GeminiClient({
 | --- | --- |
 | OpenAI Chat Completions | Image, audio, and video in one user message after each tool-result batch; tool content stays text. |
 | OpenAI Responses | Image, audio, and PDF in `function_call_output`; video in a user item after parallel outputs. |
-| Anthropic Messages | Image and PDF inside `tool_result.content`. |
+| Anthropic Messages | Images inside `tool_result.content`; PDFs are sibling `document` blocks immediately after all `tool_result` blocks in the same user message. |
 | Gemini GenerateContent | Not supported on tool results. |
 
-Unsupported modalities throw an explicit error. Audio sent as base64 input must be MP3 or WAV. Native media availability also depends on the configured model and endpoint.
+Unsupported modalities throw an explicit error. For base64 audio, Chat Completions accepts MP3 and WAV; Responses also accepts OGG, M4A, WebM, FLAC, and AAC in tool outputs and user messages. Native media availability also depends on the configured model and endpoint.
 
 ## Three-Tier Fallback (`withFallback`)
 
