@@ -451,17 +451,14 @@ describe('host/runtime · selfHealingScan · two orphan classes', () => {
 
 describe('host/runtime · built-in turn media', () => {
     it.each([
-        { name: 'host default with static input', hostStore: true, override: false, dynamic: false },
-        { name: 'agent store overrides host default with dynamic input', hostStore: true, override: true, dynamic: true },
-        { name: 'agent store without host default', hostStore: false, override: true, dynamic: false },
-    ])('forwards $name, custom scope, and request byte budget', async ({ hostStore, override, dynamic }) => {
+        { name: 'static input', dynamic: false },
+        { name: 'dynamic input', dynamic: true },
+    ])('forwards the agent store, $name, and the session ID', async ({ dynamic }) => {
         const sessionId = 'media-session';
         const docStore = createMemoryDocStore();
         const pubSub = createMemoryPubSub();
-        const defaultStore = new InMemoryMediaStore();
-        const agentStore = new InMemoryMediaStore();
-        const defaultPut = vi.spyOn(defaultStore, 'put');
-        const agentPut = vi.spyOn(agentStore, 'put');
+        const mediaStore = new InMemoryMediaStore();
+        const put = vi.spyOn(mediaStore, 'put');
         let currentMediaInput: MediaInputConfig = { image: dynamic ? 'url' : 'base64' };
         const inputCallback = vi.fn(() => currentMediaInput);
         const publicUrl = 'https://media.example/image.png';
@@ -470,10 +467,7 @@ describe('host/runtime · built-in turn media', () => {
             async execute(_input, ctx) {
                 const media: MediaRef[] = [];
                 for (const text of ['first', 'other']) {
-                    const result = await ctx.storeMedia!({ type: 'image', mimeType: 'image/png', bytes: Buffer.from(text), publicUrl });
-                    if (!result.ok)
-                        return { content: result.error, isError: true };
-                    media.push(result.media);
+                    media.push(await ctx.storeMedia!({ type: 'image', mimeType: 'image/png', bytes: Buffer.from(text), publicUrl }));
                 }
                 if (dynamic)
                     currentMediaInput = { image: 'base64' };
@@ -487,13 +481,10 @@ describe('host/runtime · built-in turn media', () => {
         const released = vi.fn();
         const host = createAgentHost({
             docStore, pubSub, logger: createMockLogger(),
-            mediaStore: hostStore ? defaultStore : undefined,
             resolveAgentConfig: () => ({
                 client, systemPrompt: '', tools: [tool],
-                mediaStore: override ? agentStore : undefined,
+                mediaStore,
                 mediaInput: dynamic ? inputCallback : currentMediaInput,
-                mediaScope: { tenant: 'example', sessionId: 'ignored' },
-                maxRequestMediaBytes: 5,
             }),
             onTurnReleased: released,
         });
@@ -502,11 +493,7 @@ describe('host/runtime · built-in turn media', () => {
             await host.injectMessage({ sessionId, content: 'read', userId: 'u', userName: 'User' });
             await vi.waitFor(() => expect(released).toHaveBeenCalledTimes(1));
             expect(client.calls).toHaveLength(2);
-            const selectedPut = override ? agentPut : defaultPut;
-            expect(override ? defaultPut : agentPut).not.toHaveBeenCalled();
-            expect(selectedPut.mock.calls.map(([input]) => input.scope)).toEqual([
-                { tenant: 'example', sessionId }, { tenant: 'example', sessionId },
-            ]);
+            expect(put.mock.calls.map(([input]) => input.sessionId)).toEqual([sessionId, sessionId]);
             if (dynamic) {
                 expect(inputCallback.mock.results.map(result => result.value)).toEqual([
                     { image: 'url' }, { image: 'url' }, { image: 'base64' },
@@ -514,9 +501,9 @@ describe('host/runtime · built-in turn media', () => {
             }
             const outbound = client.calls[1].messages.find(msg => msg.type === 'tool');
             expect(outbound?.content).toContain('Read complete');
-            expect(outbound?.content).toContain('exceeded 5 byte request media budget');
             expect(outbound?.resolvedMedia).toEqual([
                 { type: 'image', mimeType: 'image/png', url: 'data:image/png;base64,Zmlyc3Q=' },
+                { type: 'image', mimeType: 'image/png', url: 'data:image/png;base64,b3RoZXI=' },
             ]);
         }
         finally {

@@ -81,8 +81,6 @@ export interface AgentConfig {
     usage?: UsageRecorder;
     mediaStore?: MediaStore;
     mediaInput?: MediaInputConfig | (() => MediaInputConfig | undefined);
-    mediaScope?: Record<string, unknown>;
-    maxRequestMediaBytes?: number;
     largeToolResult?: import('../builtins/large-tool-result.js').LargeToolResultOptions;
     prefetchHook?: (sessionId: string) => Promise<void>;
     subagentProfiles?: SubagentProfile[];
@@ -112,8 +110,6 @@ export type ResolveAgentConfig = (sessionId: string) => Promise<TurnConfig> | Tu
 export interface AgentHostConfig {
     docStore: DocStore;
     pubSub: PubSub;
-    /** Default store for built-in turns without an AgentConfig override. */
-    mediaStore?: MediaStore;
     logger?: Logger;
     contextPruning?: boolean;
     resolveAgentConfig: ResolveAgentConfig;

@@ -5,7 +5,7 @@ import { MalformedToolArgumentsError } from '@nia-teams/ai/protocol';
 import type { AgentMessage, AssistantMessage, ToolMessage, AiPostContext, ToolExecutionResult, EventMessage, LLMChatResponse, ToolDefinition, MediaRef, } from '@nia-teams/ai/protocol';
 import { type AgentEvent, type AgentHooks, type AgentRuntimeConfig, type ExitKind, type ExitState, type HookSlot, type Logger, type RunOptions, type RuntimeState, type RuntimePluginHooks, type RuntimeToolResult, type Tool, type ToolContext, type UsageEntry, NOOP_LOGGER, } from './types.js';
 import { createSubagentTool, isSubagentHandoffSignal, } from './tools/builtin/subagent.js';
-import { DEFAULT_MAX_REQUEST_MEDIA_BYTES, hasMediaRefs, resolveRequestMedia, storeToolMedia } from './media.js';
+import { hasMediaRefs, resolveRequestMedia, storeToolMedia } from './media.js';
 export const DEFAULT_MAX_LOOP_ITERATIONS = 200;
 const DEFAULT_LLM_CALL_TIMEOUT_MS = 20 * 60 * 1000;
 const DEFAULT_LLM_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
@@ -81,9 +81,6 @@ export class AgentRuntime {
                 throw new Error(`${field} is no longer a core option; pass plugins: createDefaultBuiltinPlugins({...}) instead`);
             }
         }
-        if (cfg.maxRequestMediaBytes !== undefined && (!Number.isSafeInteger(cfg.maxRequestMediaBytes) || cfg.maxRequestMediaBytes < 0)) {
-            throw new RangeError('maxRequestMediaBytes must be a non-negative integer');
-        }
         this.cfg = cfg;
         this.logger = cfg.logger ?? NOOP_LOGGER;
     }
@@ -100,7 +97,6 @@ export class AgentRuntime {
         const turnId = opts.turnId ?? nanoid();
         const sessionId = cfg.sessionId;
         const { mediaStore } = cfg;
-        const maxMediaBytes = cfg.maxRequestMediaBytes ?? DEFAULT_MAX_REQUEST_MEDIA_BYTES;
         const currentMediaInput = () => typeof cfg.mediaInput === 'function' ? cfg.mediaInput() : cfg.mediaInput;
         const maxLoopIterations = cfg.maxLoopIterations ?? DEFAULT_MAX_LOOP_ITERATIONS;
         const llmCallTimeoutMs = cfg.llmCallTimeoutMs ?? DEFAULT_LLM_CALL_TIMEOUT_MS;
@@ -210,7 +206,7 @@ export class AgentRuntime {
                 executeSubagent: (input: Record<string, unknown>) => subagentExecutor!.execute(input, makeToolCtx(toolCallId, parentAssistantSnapshot)),
             } : {}),
             ...(mediaStore ? {
-                storeMedia: (input) => storeToolMedia(mediaStore, input, { ...cfg.mediaScope, sessionId }, currentMediaInput, maxMediaBytes),
+                storeMedia: (input) => storeToolMedia(mediaStore, input, sessionId, currentMediaInput),
             } : {}),
             activateTools: (names) => {
                 if (!opts.resolveToolDefinitions) {
@@ -703,7 +699,7 @@ export class AgentRuntime {
                         try {
                             chatSignal.throwIfAborted();
                             const outboundMessages = hasMedia
-                                ? await waitForLLMCompletion(resolveRequestMedia(llmMessages, mediaStore, currentMediaInput(), maxMediaBytes, chatSignal), chatSignal)
+                                ? await waitForLLMCompletion(resolveRequestMedia(llmMessages, mediaStore, currentMediaInput(), chatSignal), chatSignal)
                                 : llmMessages;
                             chatSignal.throwIfAborted();
                             response = await waitForLLMCompletion(client.chat({

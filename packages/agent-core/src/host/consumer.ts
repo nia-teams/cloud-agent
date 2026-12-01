@@ -123,10 +123,8 @@ export function createConsumer(opts: ConsumerOpts): Consumer {
                 ? { formatMessagesForLLM: agentCfg.formatMessagesForLLM }
                 : {}),
             ...(agentCfg.usage ? { usage: agentCfg.usage } : {}),
-            mediaStore: agentCfg.mediaStore ?? config.mediaStore,
+            mediaStore: agentCfg.mediaStore,
             mediaInput: agentCfg.mediaInput,
-            mediaScope: agentCfg.mediaScope,
-            maxRequestMediaBytes: agentCfg.maxRequestMediaBytes,
             ...(agentCfg.prefetchHook
                 ? { prefetchHook: agentCfg.prefetchHook }
                 : {}),

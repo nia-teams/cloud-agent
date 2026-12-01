@@ -24,7 +24,7 @@ AI 编程助手可加载随包分发的 `SKILL.md`：
 
 在多模态工具场景中，`@nia-teams/agent-core` 与 `@nia-teams/ai` 通过 `MediaStore` + `MediaRef` 处理跨模型媒体传输问题：
 
-- **工具原生多模态**：工具将预处理后的图片、音频、视频或 PDF 成品存入 [`MediaStore`](./packages/agent-core/README_CN.md#工具返回原生媒体)，会话历史仅保存轻量的 `MediaRef` 指针；发请求前，运行时按当前模型的 `mediaInput` 配置（URL 或 Base64）与字节预算解析媒体，再由[协议客户端](./packages/ai/README_CN.md#工具返回原生媒体)编码发送。这样既避免把 Base64 写入会话数据库或每轮重复转码源文件，也能在不改工具实现的前提下适配只收 URL（如大视频/部分国内模型）或只收 Base64（如私有文件/海外通道）的不同模型。`AgentHost` 支持共享媒体存储和逐 Agent 覆盖；用户在工具执行期间追加输入时，工具媒体仍会保留。
+- **工具原生多模态**：工具将预处理后的图片、音频、视频或 PDF 成品存入 [`MediaStore`](./packages/agent-core/README_CN.md#工具返回原生媒体)，会话历史仅保存轻量的 `MediaRef` 指针；发请求前，运行时按当前模型的 `mediaInput` 配置（URL 或 Base64）与固定的 20 MiB Base64 原始字节预算解析媒体，再由[协议客户端](./packages/ai/README_CN.md#工具返回原生媒体)编码发送。这样既避免把 Base64 写入会话数据库或每轮重复转码源文件，也能在不改工具实现的前提下适配只收 URL（如大视频/部分国内模型）或只收 Base64（如私有文件/海外通道）的不同模型。`AgentHost` 的内置回合通过解析得到的 `AgentConfig` 配置 `mediaStore` 和 `mediaInput`。用户在工具执行期间追加输入时，工具媒体仍会保留。应用可调用 `mediaStore.delete(sessionId)` 清理已停用会话的所有媒体。
 
 ---
 

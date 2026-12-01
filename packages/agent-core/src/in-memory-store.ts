@@ -1,6 +1,5 @@
-import { isDeepStrictEqual } from 'node:util';
 import { nanoid } from 'nanoid';
-import type { AgentMessage, ConversationStore, MediaScope, MediaStore, MediaStorePutInput } from './types.js';
+import type { AgentMessage, ConversationStore, MediaStore, MediaStorePutInput } from './types.js';
 export class InMemoryConversationStore implements ConversationStore {
     private messages: AgentMessage[];
     private incoming: AgentMessage[] = [];
@@ -26,7 +25,7 @@ export class InMemoryMediaStore implements MediaStore {
     private readonly records = new Map<string, MediaStorePutInput>();
     async put(input: MediaStorePutInput): Promise<string> {
         const mediaId = nanoid();
-        this.records.set(mediaId, { ...input, scope: { ...input.scope }, bytes: input.bytes && Buffer.from(input.bytes) });
+        this.records.set(mediaId, { ...input, bytes: input.bytes && Buffer.from(input.bytes) });
         return mediaId;
     }
     async getBytes(mediaId: string): Promise<Buffer | null> {
@@ -36,9 +35,9 @@ export class InMemoryMediaStore implements MediaStore {
     async getPublicUrl(mediaId: string): Promise<string | null> {
         return this.records.get(mediaId)?.publicUrl ?? null;
     }
-    async delete(scope: MediaScope): Promise<void> {
+    async delete(sessionId: string): Promise<void> {
         for (const [id, entry] of this.records) {
-            if (Object.entries(scope).every(([key, value]) => Object.hasOwn(entry.scope, key) && isDeepStrictEqual(entry.scope[key], value)))
+            if (entry.sessionId === sessionId)
                 this.records.delete(id);
         }
     }

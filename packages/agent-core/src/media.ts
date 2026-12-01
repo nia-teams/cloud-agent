@@ -1,48 +1,51 @@
 import type { AgentMessage, EventMessage, MediaInputConfig, MediaRef, OutboundAgentMessage, ResolvedMediaPart, ToolMessage } from '@nia-teams/ai/protocol';
-import type { MediaScope, MediaStore, StoreMediaInput, StoreMediaResult } from './types.js';
+import type { MediaStore, StoreMediaInput } from './types.js';
 
-export const DEFAULT_MAX_REQUEST_MEDIA_BYTES = 20 * 1024 * 1024;
+const DEFAULT_MAX_REQUEST_MEDIA_BYTES = 20 * 1024 * 1024;
 
 function isHttpsUrl(value: string | null | undefined): value is string {
     return typeof value === 'string' && /^https:\/\//i.test(value) && URL.canParse(value);
 }
 
-function budgetLabel(maxBytes: number): string {
-    return maxBytes === DEFAULT_MAX_REQUEST_MEDIA_BYTES ? '20 MiB' : `${maxBytes} byte`;
-}
-
-export async function storeToolMedia(store: MediaStore, input: StoreMediaInput, scope: MediaScope,
-    currentMediaInput: () => MediaInputConfig | undefined, maxBytes: number): Promise<StoreMediaResult> {
+export async function storeToolMedia(store: MediaStore, input: StoreMediaInput, sessionId: string,
+    currentMediaInput: () => MediaInputConfig | undefined): Promise<MediaRef> {
+    const { bytes, publicUrl, type, mimeType } = input;
+    if (!bytes && !publicUrl)
+        throw new Error('Media requires bytes or a public URL.');
+    if (publicUrl !== undefined && !isHttpsUrl(publicUrl))
+        throw new Error('Media requires an HTTPS public URL.');
+    const sizeBytes = input.sizeBytes ?? bytes?.byteLength ?? 0;
+    if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0)
+        throw new Error('Media size must be a non-negative integer.');
+    const transport = currentMediaInput()?.[type];
+    if (!transport)
+        throw new Error(`The current model does not support ${type} media.`);
+    if (transport === 'base64') {
+        if (!bytes)
+            throw new Error(`The current model requires bytes for ${type} media.`);
+        if (sizeBytes > DEFAULT_MAX_REQUEST_MEDIA_BYTES || bytes.byteLength > DEFAULT_MAX_REQUEST_MEDIA_BYTES)
+            throw new Error(`${type} media exceeded the 20 MiB request media budget.`);
+    }
+    let mediaId: string;
     try {
-        const { bytes, publicUrl, type, mimeType } = input;
-        if (!bytes && !publicUrl)
-            return { ok: false, error: 'Media requires bytes or a public URL.' };
-        if (publicUrl !== undefined && !isHttpsUrl(publicUrl))
-            return { ok: false, error: 'Media requires an HTTPS public URL.' };
-        const sizeBytes = input.sizeBytes ?? bytes?.byteLength ?? 0;
-        if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0)
-            return { ok: false, error: 'Media size must be a non-negative integer.' };
-        const transport = currentMediaInput()?.[type];
-        if (!transport)
-            return { ok: false, error: `The current model does not support ${type} media.` };
-        if (transport === 'base64') {
-            if (!bytes)
-                return { ok: false, error: `The current model requires bytes for ${type} media.` };
-            if (sizeBytes > maxBytes || bytes.byteLength > maxBytes)
-                return { ok: false, error: `${type} media exceeded the ${budgetLabel(maxBytes)} request media budget.` };
-        }
-        const mediaId = await store.put({ bytes, publicUrl, mimeType, sizeBytes, scope });
-        // Verify the URL is available now so the tool can report the failure. The store owns lazy upload and URL refresh.
-        if (transport === 'url') {
-            const url = await store.getPublicUrl(mediaId).catch(() => null);
-            if (!isHttpsUrl(url))
-                return { ok: false, error: `The media store could not provide a public URL for ${type} media.` };
-        }
-        return { ok: true, media: { type, mediaId, mimeType, sizeBytes } };
+        mediaId = await store.put({ bytes, publicUrl, mimeType, sizeBytes, sessionId });
     }
     catch {
-        return { ok: false, error: 'The media store could not save the media.' };
+        throw new Error('The media store could not save the media.');
     }
+    // Verify the URL now; the store owns lazy upload and URL refresh.
+    if (transport === 'url') {
+        let url: string | null;
+        try {
+            url = await store.getPublicUrl(mediaId);
+        }
+        catch {
+            url = null;
+        }
+        if (!isHttpsUrl(url))
+            throw new Error(`The media store could not provide a public URL for ${type} media.`);
+    }
+    return { type, mediaId, mimeType, sizeBytes };
 }
 
 export function hasMediaRefs(message: AgentMessage): message is (EventMessage | ToolMessage) & { media: MediaRef[] } {
@@ -50,10 +53,10 @@ export function hasMediaRefs(message: AgentMessage): message is (EventMessage | 
 }
 
 export async function resolveRequestMedia(messages: AgentMessage[], store: MediaStore | undefined,
-    mediaInput: MediaInputConfig | undefined, maxBytes: number, signal: AbortSignal): Promise<OutboundAgentMessage[]> {
+    mediaInput: MediaInputConfig | undefined, signal: AbortSignal): Promise<OutboundAgentMessage[]> {
     const outbound: OutboundAgentMessage[] = [...messages];
-    let remaining = maxBytes;
-    const overBudget = `exceeded ${budgetLabel(maxBytes)} request media budget`;
+    let remaining = DEFAULT_MAX_REQUEST_MEDIA_BYTES;
+    const overBudget = 'exceeded 20 MiB request media budget';
     for (let i = messages.length - 1; i >= 0; i--) {
         const message = messages[i];
         if (!hasMediaRefs(message))

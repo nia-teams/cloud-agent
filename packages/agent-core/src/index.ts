@@ -17,5 +17,5 @@ export { createDefaultBuiltinPlugins } from './builtins/index.js';
 export type { DefaultBuiltinPluginOptions, GuardrailSwitch } from './builtins/index.js';
 export { InMemoryConversationStore } from './in-memory-store.js';
 export type { AgentRuntimeRunOptions, ToolEvent } from './types.js';
-export type { MediaModality, MediaTransport, MediaInputConfig, MediaRef, ResolvedMediaPart, OutboundAgentMessage, MediaScope, MediaStorePutInput, MediaStore, StoreMediaInput, StoreMediaResult, } from './types.js';
+export type { MediaModality, MediaTransport, MediaInputConfig, MediaRef, ResolvedMediaPart, OutboundAgentMessage, MediaStorePutInput, MediaStore, StoreMediaInput, } from './types.js';
 export { InMemoryMediaStore } from './in-memory-store.js';

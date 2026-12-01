@@ -7,23 +7,19 @@ export interface ConversationStore {
     hasNew(): Promise<boolean>;
     persist(messages: AgentMessage[]): Promise<void>;
 }
-export interface MediaScope {
-    sessionId: string;
-    [key: string]: unknown;
-}
 export interface MediaStorePutInput {
     bytes?: Buffer;
     publicUrl?: string;
     mimeType: string;
     sizeBytes: number;
-    scope: MediaScope;
+    sessionId: string;
 }
 export interface MediaStore {
     put(input: MediaStorePutInput): Promise<string>;
     getBytes(mediaId: string): Promise<Buffer | null>;
     /** Return an HTTPS URL, uploading lazily if needed. Repeated calls may refresh it. */
     getPublicUrl(mediaId: string): Promise<string | null>;
-    delete(scope: MediaScope): Promise<void>;
+    delete(sessionId: string): Promise<void>;
 }
 export interface StoreMediaInput {
     bytes?: Buffer;
@@ -32,9 +28,9 @@ export interface StoreMediaInput {
     mimeType: string;
     sizeBytes?: number;
 }
-export type StoreMediaResult = { ok: true; media: MediaRef } | { ok: false; error: string };
 export interface ToolContext {
-    storeMedia?: (input: StoreMediaInput) => Promise<StoreMediaResult>;
+    /** Save media and return its reference. Rejects if the input cannot be stored or sent to the current model. */
+    storeMedia?: (input: StoreMediaInput) => Promise<MediaRef>;
     executeSubagent?: (input: Record<string, unknown>) => ReturnType<Tool['execute']>;
     metadata: Record<string, unknown>;
     sessionId: string;
@@ -162,9 +158,6 @@ export interface AgentRuntimeConfig {
     store: ConversationStore;
     mediaStore?: MediaStore;
     mediaInput?: MediaInputConfig | (() => MediaInputConfig | undefined);
-    /** Aggregate raw bytes of base64 media per model request; defaults to 20 MiB. */
-    maxRequestMediaBytes?: number;
-    mediaScope?: Record<string, unknown>;
     sessionId: string;
     usage?: UsageRecorder;
     plugins?: readonly RuntimePlugin[];

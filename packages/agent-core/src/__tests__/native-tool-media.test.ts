@@ -12,12 +12,8 @@ const toolCall = (id: string) => ({ id, name: 'read', arguments: '{}' });
 const read = (execute: Tool['execute']): Tool => ({ name: 'read', description: 'Read media', inputSchema: {}, execute });
 const storeMedia = (...inputs: StoreMediaInput[]) => read(async (_input, ctx) => {
     const media: MediaRef[] = [];
-    for (const input of inputs) {
-        const result = await ctx.storeMedia!(input);
-        if (!result.ok)
-            return { content: result.error, isError: true };
-        media.push(result.media);
-    }
+    for (const input of inputs)
+        media.push(await ctx.storeMedia!(input));
     return { content: 'Read result', media };
 });
 async function runRead(tool: Tool, config: Partial<AgentRuntimeConfig> = {}) {
@@ -38,6 +34,8 @@ describe('native tool media', () => {
     });
     it.each<{ label: string; input: StoreMediaInput; mediaInput?: MediaInputConfig; error: string; put?: boolean }>([
         { label: 'missing source', input: image, error: 'requires bytes or a public URL' },
+        { label: 'insecure public URL', input: { ...video, publicUrl: 'http://media.example/video.mp4' }, mediaInput: { video: 'url' }, error: 'requires an HTTPS public URL' },
+        { label: 'invalid size', input: { ...image, bytes: Buffer.from('image'), sizeBytes: -1 }, mediaInput: { image: 'base64' }, error: 'size must be a non-negative integer' },
         { label: 'unsupported modality', input: { ...video, publicUrl: videoUrl }, mediaInput: { image: 'url' }, error: 'does not support video media' },
         { label: 'omitted mediaInput', input: { ...image, bytes: Buffer.from('image') }, error: 'does not support image media' },
         { label: 'missing bytes', input: { ...image, publicUrl: imageUrl }, mediaInput: { image: 'base64' }, error: 'requires bytes for image media' },
@@ -60,13 +58,33 @@ describe('native tool media', () => {
         const { persisted } = await runRead(storeMedia({ ...image, bytes: Buffer.from('hello') }), { mediaStore, mediaInput: { image: 'base64' } });
         expect(persisted).toMatchObject({ isError: true, content: 'The media store could not save the media.' });
     });
+    it('reports URL lookup failures without exposing store details', async () => {
+        const mediaStore = new InMemoryMediaStore();
+        vi.spyOn(mediaStore, 'getPublicUrl').mockRejectedValueOnce(new Error('private store details'));
+        const { outbound } = await runRead(storeMedia({ ...video, publicUrl: videoUrl }), { mediaStore, mediaInput: { video: 'url' } });
+        expect(outbound).toMatchObject({ isError: true, content: 'The media store could not provide a public URL for video media.' });
+    });
+    it('lets tools catch validation errors and continue with a text result', async () => {
+        const catchError = vi.fn();
+        const { persisted } = await runRead(read(async (_input, ctx) => {
+            try {
+                await ctx.storeMedia!(image);
+            }
+            catch (error) {
+                catchError(error);
+            }
+            return 'Text result';
+        }), { mediaStore: new InMemoryMediaStore() });
+        expect(catchError).toHaveBeenCalledExactlyOnceWith(new Error('Media requires bytes or a public URL.'));
+        expect(persisted).toMatchObject({ isError: false, content: 'Text result' });
+    });
     it('stores only pointers and resolves a mixed base64 image and >20 MiB URL-only video in original order', async () => {
         const mediaStore = new InMemoryMediaStore();
         const put = vi.spyOn(mediaStore, 'put');
         const getBytes = vi.spyOn(mediaStore, 'getBytes');
         const getUrl = vi.spyOn(mediaStore, 'getPublicUrl');
         const { persisted, outbound } = await runRead(storeMedia({ ...video, publicUrl: videoUrl, sizeBytes: 30 * MiB },
-            { ...image, bytes: Buffer.from('hello') }), { mediaStore, mediaInput: { image: 'base64', video: 'url' }, mediaScope: { tenant: 'example', sessionId: 'wrong-session' } });
+            { ...image, bytes: Buffer.from('hello') }), { mediaStore, mediaInput: { image: 'base64', video: 'url' } });
         const [videoRef, imageRef] = persisted.media!;
         expect(persisted.media).toEqual([
             { ...video, mediaId: expect.any(String), sizeBytes: 30 * MiB },
@@ -74,8 +92,9 @@ describe('native tool media', () => {
         ]);
         expect(persisted).not.toHaveProperty('resolvedMedia');
         expect(JSON.stringify(persisted)).not.toMatch(/https:|base64|aGVsbG8=/);
-        expect(put.mock.calls.map(([input]) => input.scope)).toEqual([
-            { tenant: 'example', sessionId: 'session' }, { tenant: 'example', sessionId: 'session' },
+        expect(put.mock.calls).toEqual([
+            [{ bytes: undefined, publicUrl: videoUrl, mimeType: video.mimeType, sizeBytes: 30 * MiB, sessionId: 'session' }],
+            [{ bytes: Buffer.from('hello'), publicUrl: undefined, mimeType: image.mimeType, sizeBytes: 5, sessionId: 'session' }],
         ]);
         expect(getBytes.mock.calls).toEqual([[imageRef.mediaId]]);
         expect(getUrl.mock.calls).toEqual([[videoRef.mediaId], [videoRef.mediaId]]);
@@ -84,11 +103,11 @@ describe('native tool media', () => {
             { ...video, url: videoUrl }, { ...image, url: 'data:image/png;base64,aGVsbG8=' },
         ]);
     });
-    it('persists media on interleaved results and resolves it newest-first in this turn and after reload', async () => {
+    it('persists media on interleaved results and resolves it in this turn and after reload', async () => {
         const mediaStore = new InMemoryMediaStore();
-        const scope = { sessionId: 'session' };
+        const sessionId = 'session';
         const sizeBytes = 5;
-        const oldMediaId = await mediaStore.put({ ...image, bytes: Buffer.from('older'), sizeBytes, scope });
+        const oldMediaId = await mediaStore.put({ ...image, bytes: Buffer.from('older'), sizeBytes, sessionId });
         const timestamp = new Date(0);
         const store = new MemoryStore([
             { type: 'assistant', content: null, toolCalls: [toolCall('old')], timestamp },
@@ -103,7 +122,7 @@ describe('native tool media', () => {
             return result;
         });
         let mediaInput: MediaInputConfig = { image: 'base64' };
-        const config: AgentRuntimeConfig = { store, sessionId: scope.sessionId, mediaStore, mediaInput: () => mediaInput, maxRequestMediaBytes: sizeBytes };
+        const config: AgentRuntimeConfig = { store, sessionId, mediaStore, mediaInput: () => mediaInput };
         const client = new MockLLMClient([{ toolCalls: [toolCall('read')] }, { content: 'done' }]);
         await new AgentRuntime(config).run({ client, systemPrompt: '', tools: [tool] });
 
@@ -122,12 +141,13 @@ describe('native tool media', () => {
         const persistedSnapshot = structuredClone(persisted);
         const outbound = client.calls[1].messages.find(msg => msg.type === 'event' && msg.eventType === 'tool.result');
         expect(outbound?.content).toContain(resultText);
-        expect(outbound?.content).toContain('exceeded 5 byte request media budget');
         expect(outbound).not.toHaveProperty('media');
-        expect(outbound).toHaveProperty('resolvedMedia', [{ ...image, url: 'data:image/png;base64,aGVsbG8=' }]);
+        expect(outbound).toHaveProperty('resolvedMedia', [
+            { ...image, url: 'data:image/png;base64,aGVsbG8=' },
+            { ...image, url: 'data:image/png;base64,b3RoZXI=' },
+        ]);
         const oldOutbound = client.calls[1].messages.find(msg => msg.type === 'tool' && msg.toolCallId === 'old');
-        expect(oldOutbound?.content).toContain('exceeded 5 byte request media budget');
-        expect(oldOutbound).not.toHaveProperty('resolvedMedia');
+        expect(oldOutbound).toHaveProperty('resolvedMedia', [{ ...image, url: 'data:image/png;base64,b2xkZXI=' }]);
 
         // Reload only the interleaved turn to exercise the request path with event references alone.
         const reloaded = new MemoryStore(structuredClone(store.stored.slice(2)));
@@ -138,7 +158,7 @@ describe('native tool media', () => {
             return nextClient.calls[0].messages.find(msg => msg.type === 'event' && msg.eventType === 'tool.result');
         };
         expect(await nextRequest()).toEqual(outbound);
-        await mediaStore.delete(scope);
+        await mediaStore.delete(sessionId);
         expect((await nextRequest())?.content).toContain('image bytes are missing or expired');
         mediaInput = {};
         expect((await nextRequest())?.content).toContain('the current model does not support image media');
@@ -209,7 +229,7 @@ describe('native tool media', () => {
         expect(switched.content).toContain('the current model does not support video media');
         expect(switched.resolvedMedia).toBeUndefined();
         model = { image: 'url', video: 'url' };
-        await mediaStore.delete({ sessionId: 'session' });
+        await mediaStore.delete('session');
         getUrl.mockRejectedValueOnce(new Error('private details'));
         const expired = await next();
         expect(expired.content).toContain('the media store could not resolve image media');
@@ -226,22 +246,24 @@ describe('native tool media', () => {
         expect(outbound).not.toHaveProperty('media');
         expect(persisted.content).toBe('text');
     });
-    it('keeps in-memory bytes isolated and deletes only matching scopes', async () => {
+    it('keeps in-memory bytes isolated and deletes only the requested session', async () => {
         const mediaStore = new InMemoryMediaStore();
         const bytes = Buffer.from('hello');
         const entry = { bytes, mimeType: 'image/png', sizeBytes: 5, publicUrl: imageUrl };
-        const first = await mediaStore.put({ ...entry, scope: { sessionId: 's', tenant: 'one' } });
-        const second = await mediaStore.put({ ...entry, scope: { sessionId: 's', tenant: 'two' } });
-        const third = await mediaStore.put({ ...entry, scope: { sessionId: 'other', tenant: 'one' } });
+        const first = await mediaStore.put({ ...entry, sessionId: 's' });
+        const second = await mediaStore.put({ ...entry, sessionId: 's' });
+        const third = await mediaStore.put({ ...entry, sessionId: 'other' });
         bytes.fill(0);
         const stored = await mediaStore.getBytes(first);
         expect(stored?.toString()).toBe('hello');
         stored?.fill(0);
         expect((await mediaStore.getBytes(first))?.toString()).toBe('hello');
-        await mediaStore.delete({ sessionId: 's', tenant: 'one' });
+        await mediaStore.delete('s');
         expect(await mediaStore.getPublicUrl(first)).toBeNull();
         expect(await mediaStore.getBytes(first)).toBeNull();
-        expect(await mediaStore.getPublicUrl(second)).toBe(imageUrl);
+        expect(await mediaStore.getPublicUrl(second)).toBeNull();
+        expect(await mediaStore.getBytes(second)).toBeNull();
         expect(await mediaStore.getPublicUrl(third)).toBe(imageUrl);
+        expect((await mediaStore.getBytes(third))?.toString()).toBe('hello');
     });
 });

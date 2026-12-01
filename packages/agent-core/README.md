@@ -347,13 +347,12 @@ const readImageTool: Tool = {
     if (!ctx.storeMedia) return { content: "MediaStore is not configured.", isError: true };
     // Run preprocessing (resize, crop, transcode) once before storing
     const bytes = await readFile(String(input.path));
-    const stored = await ctx.storeMedia({
+    const media = await ctx.storeMedia({
       bytes,
       type: "image",
       mimeType: "image/png",
     });
-    if (!stored.ok) return { content: stored.error, isError: true };
-    return { content: `Loaded ${input.path}`, media: [stored.media] };
+    return { content: `Loaded ${input.path}`, media: [media] };
   },
 };
 
@@ -363,18 +362,21 @@ const runtime = new AgentRuntime({
   mediaStore,
   // Callback reflects model changes between requests
   mediaInput: () => currentMediaInput,
-  maxRequestMediaBytes: 20 * 1024 * 1024, // Default 20 MiB (raw bytes for base64 media only)
 });
 ```
 
 #### Implementation Notes
 
-For built-in `AgentHost` turns, `AgentHostConfig.mediaStore` is a shared default. The resolved `AgentConfig` can override `mediaStore` and set `mediaInput` (including a dynamic callback), `mediaScope`, and `maxRequestMediaBytes`. If new user input arrives while tools run, media references stay with the `tool.result` event and are resolved like ordinary tool results.
+For built-in `AgentHost` turns, set `mediaStore` and `mediaInput` (which can be a dynamic callback) in the resolved `AgentConfig`.
+
+`ctx.storeMedia` returns a `MediaRef` directly. If it throws, the runtime reports an uncaught error as a tool result with `isError: true`; tools can catch the error to handle it themselves.
+
+If new user input arrives while tools run, media references stay with the `tool.result` event and are resolved like ordinary tool results.
 
 - **Preprocess once; do not re-read or re-transcode on every request**: Image resizing/cropping, PDF page extraction, and audio/video transcoding belong in the tool before calling `ctx.storeMedia`. Store the ready-to-send bytes in `MediaStore` so subsequent turns only read the stored artifact instead of touching the original file or transcoding again.
 - **Do not rely on base64 alone, and do not cache base64 in process memory**: Base64-only pipelines hit upstream payload caps on large files or video, while URL-only pipelines cannot serve private files or base64-only providers. A production `MediaStore` (such as MongoDB GridFS, S3/OSS, or local disk) should support both `getBytes` and `getPublicUrl`: encode bytes returned by `getBytes` only for the outgoing request without keeping a global in-memory base64 cache (which can cause OOM), and implement `getPublicUrl` with lazy upload plus persistent URL caching to avoid re-uploading on repeated calls (`getPublicUrl` may be called at tool time and again at request time).
-- **Budgeting and per-request degradation**: Conversation history holds only `MediaRef` pointers. Before each model call, the runtime allocates the raw-byte budget (default 20 MiB, overridden via `maxRequestMediaBytes`) for base64 media from newest to oldest; URL media does not consume this budget. Missing, unsupported, or over-budget media becomes a text note for that request only, without mutating history or aborting the session.
-- **Scope and cleanup**: `InMemoryMediaStore` is process-local, accepts preexisting URLs, and does not upload bytes; use it for local development and tests. Writes include `sessionId` and optional `mediaScope` fields; call `mediaStore.delete(scope)` from the application when retiring the corresponding scope.
+- **Budgeting and per-request degradation**: Conversation history holds only `MediaRef` pointers. Before each model call, the runtime allocates a fixed 20 MiB raw-byte budget for base64 media from newest to oldest; URL media does not consume this budget. Missing, unsupported, or over-budget media becomes a text note for that request only, without mutating history or aborting the session.
+- **Session cleanup**: `InMemoryMediaStore` is process-local, accepts preexisting URLs, and does not upload bytes; use it for local development and tests. The runtime passes `sessionId` directly in `MediaStore.put` input. Call `mediaStore.delete(sessionId)` from the application to remove all media for a retired session.
 
 ### Concurrency Order
 
