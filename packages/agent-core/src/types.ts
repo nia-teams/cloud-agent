@@ -16,7 +16,8 @@ export interface MediaStorePutInput {
 }
 export interface MediaStore {
     put(input: MediaStorePutInput): Promise<string>;
-    getBytes(mediaId: string): Promise<Buffer | null>;
+    /** Return pre-encoded raw Base64 without a data: prefix, or null if unavailable or unsupported. */
+    getBase64(mediaId: string): Promise<string | null>;
     /** Return an HTTPS URL, uploading lazily if needed. Repeated calls may refresh it. */
     getPublicUrl(mediaId: string): Promise<string | null>;
     delete(sessionId: string): Promise<void>;

@@ -22,15 +22,14 @@ export class InMemoryConversationStore implements ConversationStore {
     async persist(messages: AgentMessage[]): Promise<void> { this.messages.push(...structuredClone(messages)); }
 }
 export class InMemoryMediaStore implements MediaStore {
-    private readonly records = new Map<string, MediaStorePutInput>();
-    async put(input: MediaStorePutInput): Promise<string> {
+    private readonly records = new Map<string, { base64?: string; publicUrl?: string; sessionId: string }>();
+    async put({ bytes, publicUrl, sessionId }: MediaStorePutInput): Promise<string> {
         const mediaId = nanoid();
-        this.records.set(mediaId, { ...input, bytes: input.bytes && Buffer.from(input.bytes) });
+        this.records.set(mediaId, { base64: bytes?.toString('base64'), publicUrl, sessionId });
         return mediaId;
     }
-    async getBytes(mediaId: string): Promise<Buffer | null> {
-        const bytes = this.records.get(mediaId)?.bytes;
-        return bytes ? Buffer.from(bytes) : null;
+    async getBase64(mediaId: string): Promise<string | null> {
+        return this.records.get(mediaId)?.base64 ?? null;
     }
     async getPublicUrl(mediaId: string): Promise<string | null> {
         return this.records.get(mediaId)?.publicUrl ?? null;

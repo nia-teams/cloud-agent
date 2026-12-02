@@ -85,17 +85,25 @@ export async function resolveRequestMedia(messages: AgentMessage[], store: Media
                         unavailable = overBudget;
                     }
                     else {
-                        const bytes = await store.getBytes(mediaId);
-                        if (!bytes) {
-                            unavailable = `${type} bytes are missing or expired`;
+                        const base64 = await store.getBase64(mediaId);
+                        if (!base64) {
+                            unavailable = `${type} base64 is missing or expired`;
                         }
-                        else if (bytes.byteLength > remaining) {
+                        else if (base64.length > Math.ceil(remaining / 3) * 4) {
                             unavailable = overBudget;
                         }
                         else {
-                            resolvedMedia.push({ type, url: `data:${mimeType};base64,${bytes.toString('base64')}`, mimeType });
-                            remaining -= bytes.byteLength;
-                            continue;
+                            // Base64 bodies that share an encoded length can differ by up to two decoded bytes.
+                            const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+                            const decodedBytes = Math.floor((base64.length - padding) * 3 / 4);
+                            if (decodedBytes > remaining) {
+                                unavailable = overBudget;
+                            }
+                            else {
+                                resolvedMedia.push({ type, url: `data:${mimeType};base64,${base64}`, mimeType });
+                                remaining -= decodedBytes;
+                                continue;
+                            }
                         }
                     }
                 }

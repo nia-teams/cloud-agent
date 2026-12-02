@@ -81,7 +81,7 @@ describe('native tool media', () => {
     it('stores only pointers and resolves a mixed base64 image and >20 MiB URL-only video in original order', async () => {
         const mediaStore = new InMemoryMediaStore();
         const put = vi.spyOn(mediaStore, 'put');
-        const getBytes = vi.spyOn(mediaStore, 'getBytes');
+        const getBase64 = vi.spyOn(mediaStore, 'getBase64');
         const getUrl = vi.spyOn(mediaStore, 'getPublicUrl');
         const { persisted, outbound } = await runRead(storeMedia({ ...video, publicUrl: videoUrl, sizeBytes: 30 * MiB },
             { ...image, bytes: Buffer.from('hello') }), { mediaStore, mediaInput: { image: 'base64', video: 'url' } });
@@ -96,7 +96,7 @@ describe('native tool media', () => {
             [{ bytes: undefined, publicUrl: videoUrl, mimeType: video.mimeType, sizeBytes: 30 * MiB, sessionId: 'session' }],
             [{ bytes: Buffer.from('hello'), publicUrl: undefined, mimeType: image.mimeType, sizeBytes: 5, sessionId: 'session' }],
         ]);
-        expect(getBytes.mock.calls).toEqual([[imageRef.mediaId]]);
+        expect(getBase64.mock.calls).toEqual([[imageRef.mediaId]]);
         expect(getUrl.mock.calls).toEqual([[videoRef.mediaId], [videoRef.mediaId]]);
         expect(outbound).not.toHaveProperty('media');
         expect(outbound.resolvedMedia).toEqual([
@@ -159,29 +159,33 @@ describe('native tool media', () => {
         };
         expect(await nextRequest()).toEqual(outbound);
         await mediaStore.delete(sessionId);
-        expect((await nextRequest())?.content).toContain('image bytes are missing or expired');
+        expect((await nextRequest())?.content).toContain('image base64 is missing or expired');
         mediaInput = {};
         expect((await nextRequest())?.content).toContain('the current model does not support image media');
         expect(persisted).toEqual(persistedSnapshot);
     });
     it('allows a URL store to upload supplied bytes lazily', async () => {
         const mediaStore = new InMemoryMediaStore();
-        const uploads = vi.fn(() => videoUrl);
+        const put = vi.spyOn(mediaStore, 'put');
+        const getBase64 = vi.spyOn(mediaStore, 'getBase64');
+        const uploads = vi.fn((_bytes: Buffer) => videoUrl);
         const urls = new Map<string, string>();
         const getUrl = vi.spyOn(mediaStore, 'getPublicUrl').mockImplementation(async id => {
-            if (!urls.has(id) && await mediaStore.getBytes(id))
-                urls.set(id, uploads());
+            const bytes = put.mock.calls[0]?.[0].bytes;
+            if (!urls.has(id) && bytes)
+                urls.set(id, uploads(bytes));
             return urls.get(id) ?? null;
         });
         const { outbound } = await runRead(storeMedia({ ...video, bytes: Buffer.from('video') }), { mediaStore, mediaInput: { video: 'url' } });
         expect(outbound.resolvedMedia).toEqual([{ ...video, url: videoUrl }]);
         expect(getUrl).toHaveBeenCalledTimes(2); // Tool-time validation and outbound resolution.
-        expect(uploads).toHaveBeenCalledTimes(1);
+        expect(uploads).toHaveBeenCalledExactlyOnceWith(Buffer.from('video'));
+        expect(getBase64).not.toHaveBeenCalled();
     });
     it('uses newest-first budget, checks actual bytes, and does not charge URLs', async () => {
         const mediaStore = new InMemoryMediaStore();
-        const bytes = Buffer.alloc(11 * MiB);
-        const getBytes = vi.spyOn(mediaStore, 'getBytes').mockResolvedValue(bytes);
+        const base64 = Buffer.alloc(11 * MiB).toString('base64');
+        const getBase64 = vi.spyOn(mediaStore, 'getBase64').mockResolvedValue(base64);
         const getUrl = vi.spyOn(mediaStore, 'getPublicUrl').mockResolvedValue(videoUrl);
         const pastTool = (id: string, mediaId: string, sizeBytes: number): ToolMessage => ({
             type: 'tool', toolCallId: id, content: id, timestamp: new Date(), media: [{ ...image, sizeBytes, mediaId }],
@@ -200,14 +204,43 @@ describe('native tool media', () => {
             .run({ client, systemPrompt: '', tools: [] });
         const [oldestOut, middleOut, newestOut] = client.calls[0].messages.filter(message => message.type === 'tool');
         expect(getUrl.mock.calls).toEqual([['video']]);
-        expect(getBytes.mock.calls).toEqual([['new-image'], ['middle-image']]);
+        expect(getBase64.mock.calls).toEqual([['new-image'], ['middle-image']]);
         for (const dropped of [oldestOut, middleOut]) {
             expect(dropped.resolvedMedia).toBeUndefined();
             expect(dropped.content).toContain('[Media unavailable: exceeded 20 MiB request media budget. Call read again or continue based on text.]');
         }
         expect(newestOut.resolvedMedia?.map(part => part.type)).toEqual(['video', 'image']);
-        expect(newestOut.resolvedMedia?.[1].url.length).toBe('data:image/png;base64,'.length + Math.ceil(bytes.length / 3) * 4);
+        expect(newestOut.resolvedMedia?.[1].url.length).toBe('data:image/png;base64,'.length + base64.length);
         expect(store.stored.slice(0, history.length)).toEqual(before);
+    });
+    it.each([null, ''])('degrades to text when getBase64 returns %j', async base64 => {
+        const mediaStore = new InMemoryMediaStore();
+        vi.spyOn(mediaStore, 'getBase64').mockResolvedValue(base64);
+        const { outbound, persisted } = await runRead(storeMedia({ ...image, bytes: Buffer.from('image') }),
+            { mediaStore, mediaInput: { image: 'base64' } });
+        expect(outbound.content).toContain('image base64 is missing or expired');
+        expect(outbound.resolvedMedia).toBeUndefined();
+        expect(persisted.content).toBe('Read result');
+        expect(persisted.media).toHaveLength(1);
+    });
+    it.each([
+        { label: 'exactly 20 MiB', size: 20 * MiB, fits: true },
+        { label: 'one over-budget byte with the same encoded length', size: 20 * MiB + 1, fits: false },
+        { label: 'an over-budget encoded length', size: 20 * MiB + 2, fits: false },
+    ])('checks the returned Base64 size: $label', async ({ size, fits }) => {
+        const mediaStore = new InMemoryMediaStore();
+        const base64 = Buffer.alloc(size).toString('base64');
+        vi.spyOn(mediaStore, 'getBase64').mockResolvedValue(base64);
+        const { outbound } = await runRead(storeMedia({ ...image, bytes: Buffer.from('image') }),
+            { mediaStore, mediaInput: { image: 'base64' } });
+        if (fits) {
+            expect(outbound.resolvedMedia).toHaveLength(1);
+            expect(outbound.resolvedMedia?.[0].url === `data:image/png;base64,${base64}`).toBe(true);
+        }
+        else {
+            expect(outbound.content).toContain('exceeded 20 MiB request media budget');
+            expect(outbound.resolvedMedia).toBeUndefined();
+        }
     });
     it('resolves against each model without mutating stored media or caching expired URLs', async () => {
         let model: MediaInputConfig | undefined = { image: 'url', video: 'url' };
@@ -225,7 +258,7 @@ describe('native tool media', () => {
         };
         model = { image: 'base64' };
         const switched = await next();
-        expect(switched.content).toContain('image bytes are missing or expired');
+        expect(switched.content).toContain('image base64 is missing or expired');
         expect(switched.content).toContain('the current model does not support video media');
         expect(switched.resolvedMedia).toBeUndefined();
         model = { image: 'url', video: 'url' };
@@ -246,24 +279,24 @@ describe('native tool media', () => {
         expect(outbound).not.toHaveProperty('media');
         expect(persisted.content).toBe('text');
     });
-    it('keeps in-memory bytes isolated and deletes only the requested session', async () => {
+    it('encodes in-memory bytes once per put and deletes only the requested session', async () => {
         const mediaStore = new InMemoryMediaStore();
         const bytes = Buffer.from('hello');
+        const encode = vi.spyOn(bytes, 'toString');
         const entry = { bytes, mimeType: 'image/png', sizeBytes: 5, publicUrl: imageUrl };
         const first = await mediaStore.put({ ...entry, sessionId: 's' });
         const second = await mediaStore.put({ ...entry, sessionId: 's' });
         const third = await mediaStore.put({ ...entry, sessionId: 'other' });
         bytes.fill(0);
-        const stored = await mediaStore.getBytes(first);
-        expect(stored?.toString()).toBe('hello');
-        stored?.fill(0);
-        expect((await mediaStore.getBytes(first))?.toString()).toBe('hello');
+        expect(await mediaStore.getBase64(first)).toBe('aGVsbG8=');
+        expect(await mediaStore.getBase64(first)).toBe('aGVsbG8=');
+        expect(encode.mock.calls).toEqual([['base64'], ['base64'], ['base64']]);
         await mediaStore.delete('s');
         expect(await mediaStore.getPublicUrl(first)).toBeNull();
-        expect(await mediaStore.getBytes(first)).toBeNull();
+        expect(await mediaStore.getBase64(first)).toBeNull();
         expect(await mediaStore.getPublicUrl(second)).toBeNull();
-        expect(await mediaStore.getBytes(second)).toBeNull();
+        expect(await mediaStore.getBase64(second)).toBeNull();
         expect(await mediaStore.getPublicUrl(third)).toBe(imageUrl);
-        expect((await mediaStore.getBytes(third))?.toString()).toBe('hello');
+        expect(await mediaStore.getBase64(third)).toBe('aGVsbG8=');
     });
 });

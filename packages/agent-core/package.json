@@ -1,6 +1,6 @@
 {
   "name": "@nia-teams/agent-core",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "Portable agent runtime and session host.",
   "type": "module",
   "main": "./dist/index.js",
