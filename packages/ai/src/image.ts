@@ -1,3 +1,4 @@
+import { forwardAbort } from './abort.js';
 import { fetch as undiciFetch, FormData as UndiciFormData, type Dispatcher } from 'undici';
 import { scopeLogger, type Logger } from './logger.js';
 import { createProxyDispatcher, getDefaultHttpDispatcher } from './proxy-dispatcher.js';
@@ -83,20 +84,13 @@ function combineAbort(external: AbortSignal | undefined, timeoutMs: number): {
     cancel: () => void;
 } {
     const ac = new AbortController();
-    const onExternal = () => ac.abort(external?.reason);
-    if (external) {
-        if (external.aborted)
-            ac.abort(external.reason);
-        else
-            external.addEventListener('abort', onExternal, { once: true });
-    }
+    const detach = forwardAbort(external, ac);
     const timer = setTimeout(() => ac.abort(new Error(`image generation timed out after ${timeoutMs}ms`)), timeoutMs);
     return {
         signal: ac.signal,
         cancel: () => {
             clearTimeout(timer);
-            if (external)
-                external.removeEventListener('abort', onExternal);
+            detach();
         },
     };
 }

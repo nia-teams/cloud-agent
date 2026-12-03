@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import { canonicalFixture } from './fixtures/canonical.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ResponsesClient } from '../clients/responses.js';
@@ -146,6 +147,31 @@ describe('ResponsesClient (/v1/responses)', () => {
         }));
         await new ResponsesClient({ apiKey: 'test', model: 'gpt-6.1-sol', promptCacheKey }).chat({ messages: canonicalFixture([{ role: 'user', content: 'Hi' }]) });
         expect(sent).not.toHaveProperty('prompt_cache_key');
+    });
+    it.each([
+        { label: 'an Error', thrown: new Error('stream callback failed') },
+        { label: 'undefined', thrown: undefined },
+    ])('preserves $label thrown by onStreamDelta and detaches the parent listener', async ({ thrown }) => {
+        const parent = new AbortController();
+        let transportSignal: AbortSignal | null | undefined;
+        vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+            transportSignal = init.signal;
+            return sseResponse([
+                { data: { type: 'response.output_text.delta', delta: 'partial' } },
+                { data: { type: 'response.completed', response: { id: 'response', status: 'completed' } } },
+            ]);
+        }));
+        const onStreamDelta = vi.fn(() => {
+            expect(getEventListeners(parent.signal, 'abort').length).toBeGreaterThan(0);
+            throw thrown;
+        });
+        const client = new ResponsesClient({ apiKey: 'test', model: 'test-model' });
+
+        await expect(client.chat({ messages: [], signal: parent.signal, onStreamDelta })).rejects.toBe(thrown);
+        expect(onStreamDelta).toHaveBeenCalledExactlyOnceWith({ type: 'text', content: 'partial' });
+        expect(transportSignal?.reason).toBe('stream_closed');
+        expect(parent.signal.aborted).toBe(false);
+        expect(getEventListeners(parent.signal, 'abort')).toHaveLength(0);
     });
     it('streams reasoning, tool calls, and preserves signed output items in reasoningDetails for replay', async () => {
         const requests: Array<{

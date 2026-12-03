@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentRuntime } from '../runtime.js';
 import { isRateLimitError, rateLimitDelayMs } from '../rate-limit-retry.js';
@@ -22,6 +23,28 @@ describe('shared runtime 429 current-step retry', () => {
         expect(client.calls).toHaveLength(3);
         expect(client.calls[1].messages).toBe(client.calls[0].messages);
         expect(store.stored.filter(m => m.type === 'assistant')).toHaveLength(1);
+    });
+    it('detaches each replaced deadline from the turn signal before retrying and on completion', async () => {
+        const parent = new AbortController();
+        const addListener = vi.spyOn(AbortSignal.prototype, 'addEventListener');
+        const client = new MockLLMClient([{ throws: limited() }, { content: 'done' }]);
+        const chat = client.chat.bind(client);
+        let turnSignal: AbortSignal | undefined;
+        client.chat = async request => {
+            turnSignal ??= addListener.mock.contexts.find(signal => signal !== parent.signal) as AbortSignal;
+            expect(turnSignal).toBeDefined();
+            expect(getEventListeners(turnSignal!, 'abort')).toHaveLength(1);
+            return chat(request);
+        };
+        try {
+            const runtime = new AgentRuntime({ store: new MemoryStore([userEvent('task')]) });
+            await runtime.run({ client, systemPrompt: '', tools: [], abortSignal: parent.signal });
+            expect(client.calls).toHaveLength(2);
+            expect(client.calls[0].signal).not.toBe(client.calls[1].signal);
+            expect(getEventListeners(turnSignal!, 'abort')).toHaveLength(0);
+            expect(getEventListeners(parent.signal, 'abort')).toHaveLength(0);
+        }
+        finally { addListener.mockRestore(); }
     });
     it('exhausts exactly two retries without persisting a fabricated assistant', async () => {
         const client = new MockLLMClient([{ throws: limited() }, { throws: limited() }, { throws: limited() }]);

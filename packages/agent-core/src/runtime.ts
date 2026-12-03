@@ -1,3 +1,4 @@
+import { forwardAbort } from './abort.js';
 import { nanoid } from 'nanoid';
 import { isRateLimitError, rateLimitDelayMs, waitForRateLimit } from './rate-limit-retry.js';
 import { buildTurnStart, buildTurnEnd, buildTurnError, buildThinkingStart, buildThinkingEnd, buildTextDelta, buildToolInputStart, buildToolInputDelta, buildToolCallStart, buildToolCallEnd, buildUsageUpdate, buildInterleaveStart, } from './protocol/event-builders.js';
@@ -22,15 +23,17 @@ function validateLLMTimeout(timeoutMs: number): void {
         throw new RangeError('LLM timeout must be an integer between 0 and 4294967295 ms');
     }
 }
-function createLLMDeadline(maxDurationMs: number, idleTimeoutMs: number) {
+function createLLMDeadline(source: AbortSignal, maxDurationMs: number, idleTimeoutMs: number) {
     validateLLMTimeout(maxDurationMs);
     validateLLMTimeout(idleTimeoutMs);
     const controller = new AbortController();
+    const detach = forwardAbort(source, controller);
     let timeoutKind: 'idle' | 'max_duration' | undefined;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
     let disposed = false;
     const dispose = () => {
         disposed = true;
+        detach();
         clearTimeout(maxTimer);
         clearTimeout(idleTimer);
     };
@@ -85,6 +88,16 @@ export class AgentRuntime {
         this.logger = cfg.logger ?? NOOP_LOGGER;
     }
     async run(opts: RunOptions): Promise<void> {
+        const controller = new AbortController();
+        const detach = forwardAbort(opts.abortSignal, controller);
+        try {
+            await this.runTurn(opts, controller.signal);
+        }
+        finally {
+            detach();
+        }
+    }
+    private async runTurn(opts: RunOptions, signal: AbortSignal): Promise<void> {
         assertExplicitToolList(opts);
         const cfg = this.cfg;
         const logger = this.logger;
@@ -110,16 +123,6 @@ export class AgentRuntime {
                 : [];
         const onEvent = opts.onEvent ?? (() => undefined);
         const emit = (e: AgentEvent) => onEvent(e);
-        const internalAbort = new AbortController();
-        const userSignal = opts.abortSignal;
-        const onUserAbort = () => internalAbort.abort();
-        if (userSignal) {
-            if (userSignal.aborted)
-                internalAbort.abort();
-            else
-                userSignal.addEventListener('abort', onUserAbort, { once: true });
-        }
-        const signal = internalAbort.signal;
         const mergedToolsMap = new Map<string, Tool>();
         for (const t of opts.tools)
             mergedToolsMap.set(t.name, t);
@@ -677,8 +680,6 @@ export class AgentRuntime {
                 const hasMedia = llmMessages.some(hasMediaRefs);
                 let thinkingStarted = false;
                 let hasEmittedDelta = false;
-                let callDeadline = createLLMDeadline(llmCallTimeoutMs, llmIdleTimeoutMs);
-                let chatSignal = AbortSignal.any([signal, callDeadline.signal]);
                 let rateLimitRetries = 0;
                 let malformedRetries = 0;
                 const rateLimitDeadline = Date.now() + 5 * 60000;
@@ -693,6 +694,8 @@ export class AgentRuntime {
                     timeoutMs: llmCallTimeoutMs,
                     idleTimeoutMs: Math.min(llmIdleTimeoutMs, llmCallTimeoutMs),
                 }, 'LLM call start');
+                let callDeadline = createLLMDeadline(signal, llmCallTimeoutMs, llmIdleTimeoutMs);
+                let chatSignal = callDeadline.signal;
                 let response: LLMChatResponse;
                 try {
                     for (let attempt = 0;; attempt++) {
@@ -780,8 +783,8 @@ export class AgentRuntime {
                                     if (Date.now() >= rateLimitDeadline)
                                         throw err;
                                     callDeadline.dispose();
-                                    callDeadline = createLLMDeadline(Math.min(llmCallTimeoutMs, Math.max(1, rateLimitDeadline - Date.now())), llmIdleTimeoutMs);
-                                    chatSignal = AbortSignal.any([signal, callDeadline.signal]);
+                                    callDeadline = createLLMDeadline(signal, Math.min(llmCallTimeoutMs, Math.max(1, rateLimitDeadline - Date.now())), llmIdleTimeoutMs);
+                                    chatSignal = callDeadline.signal;
                                     continue;
                                 }
                             }
@@ -1231,8 +1234,6 @@ export class AgentRuntime {
         }
         if (!state.exit)
             state.exit = { kind: 'done' };
-        if (userSignal)
-            userSignal.removeEventListener('abort', onUserAbort);
         if (state.exit.kind === 'error') {
             const err = state.exit.error;
             const isTimeout = err.name === 'TimeoutError';

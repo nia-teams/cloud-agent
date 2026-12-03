@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import { canonicalFixture } from './fixtures/canonical.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Dispatcher } from 'undici';
@@ -297,6 +298,22 @@ describe('OpenAIClient SDK stream failure contract', () => {
         const error = await rejected(makeClient().chat(request()));
         expect(error).toBeInstanceOf(OpenAIStreamProtocolError);
         expect(error.message).toMatch(/tool.*structure|metadata/i);
+    });
+    it.each([
+        { label: 'an Error', thrown: new Error('stream callback failed') },
+        { label: 'undefined', thrown: undefined },
+    ])('preserves $label thrown by onStreamDelta and detaches the parent listener', async ({ thrown }) => {
+        const parent = new AbortController();
+        mockSse(wire([chunk({ content: 'partial' }), chunk({}, 'stop')]));
+        const onStreamDelta = vi.fn(() => {
+            expect(getEventListeners(parent.signal, 'abort').length).toBeGreaterThan(0);
+            throw thrown;
+        });
+
+        await expect(makeClient().chat(request({ signal: parent.signal, onStreamDelta }))).rejects.toBe(thrown);
+        expect(onStreamDelta).toHaveBeenCalledExactlyOnceWith({ type: 'text', content: 'partial' });
+        expect(parent.signal.aborted).toBe(false);
+        expect(getEventListeners(parent.signal, 'abort')).toHaveLength(0);
     });
     it.each([
         { name: 'abort before finish', reasonName: 'AbortError', finished: false },

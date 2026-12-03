@@ -1,3 +1,4 @@
+import { forwardAbort } from '../../abort.js';
 import type { AgentEvent } from '../../types.js';
 import type { Tool, ToolContext, SubagentProfile, SubagentStore, ConversationStore, AgentMessage, AssistantMessage, SubagentResultForFormat, RunOptions, SubagentRunDoc, } from '../../types.js';
 import { AgentRuntime, DEFAULT_MAX_LOOP_ITERATIONS } from '../../runtime.js';
@@ -336,13 +337,7 @@ export function createSubagentTool(opts: CreateSubagentToolOptions): Tool {
             const cancelController = new AbortController();
             const key = cancelKey(ctx.sessionId, parentToolCallId);
             activeSubagents.set(key, cancelController);
-            const onParentAbort = () => cancelController.abort();
-            if (ctx.signal.aborted) {
-                cancelController.abort();
-            }
-            else {
-                ctx.signal.addEventListener('abort', onParentAbort, { once: true });
-            }
+            const detachParentAbort = forwardAbort(ctx.signal, cancelController);
             let lastBlockUpdate: Promise<unknown> = Promise.resolve();
             let finalResult = '';
             let finalStatus: 'complete' | 'error' | 'cancelled' = 'complete';
@@ -486,7 +481,7 @@ export function createSubagentTool(opts: CreateSubagentToolOptions): Tool {
             }
             finally {
                 activeSubagents.delete(key);
-                ctx.signal.removeEventListener('abort', onParentAbort);
+                detachParentAbort();
                 await lastBlockUpdate;
             }
             if (didHandoff) {

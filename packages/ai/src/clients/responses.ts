@@ -1,3 +1,4 @@
+import { STREAM_CLOSED, withStreamTransport } from '../abort.js';
 import { OpenAIAdapter } from '../adapters/openai.js';
 import { parseMediaUrl, responsesAudioFormat, type ResponsesAudioFormat } from '../adapters/media.js';
 import type { ResolvedMediaPart } from '../protocol/types.js';
@@ -422,7 +423,7 @@ export class ResponsesClient implements ILLMClient {
             body.tool_choice = request.toolChoice === 'none' ? 'none' : 'auto';
         }
         if (onStreamDelta) {
-            return this.chatStreaming(body, onStreamDelta, signal);
+            return withStreamTransport(signal, transport => this.chatStreaming(body, onStreamDelta, transport, signal));
         }
         return this.chatNonStreaming(body, signal);
     }
@@ -436,12 +437,8 @@ export class ResponsesClient implements ILLMClient {
             upstreamCompletionId: data.id || null,
         });
     }
-    private async chatStreaming(body: Record<string, unknown>, onStreamDelta: (delta: StreamDelta) => void, signal?: AbortSignal): Promise<LLMChatResponse> {
-        const transportController = new AbortController();
-        const transportSignal = signal
-            ? AbortSignal.any([signal, transportController.signal])
-            : transportController.signal;
-        const response = await this.postResponses({ ...body, stream: true }, transportSignal, true);
+    private async chatStreaming(body: Record<string, unknown>, onStreamDelta: (delta: StreamDelta) => void, transport: AbortController, signal?: AbortSignal): Promise<LLMChatResponse> {
+        const response = await this.postResponses({ ...body, stream: true }, transport.signal, true);
         const upstreamRequestId = ResponsesClient.extractUpstreamRequestId(response);
         const sseController = new AbortController();
         const events = _iterSSEMessages(response as never, sseController);
@@ -469,8 +466,8 @@ export class ResponsesClient implements ILLMClient {
             upstreamCompletionId: responseId || null,
         });
         const stopSource = () => {
-            sseController.abort();
-            transportController.abort();
+            sseController.abort(STREAM_CLOSED);
+            transport.abort(STREAM_CLOSED);
             void events.return(undefined).catch(() => { });
             void response.body?.cancel().catch(() => { });
         };

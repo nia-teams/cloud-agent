@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import { describe, it, expect, vi } from 'vitest';
 import { createDecisionClient, DecisionTimeoutError } from '../decision.js';
 import type { ILLMClient } from '../protocol/index.js';
@@ -20,9 +21,49 @@ describe('structured decisions', () => {
   try { await expect(createDecisionClient({ client: make(() => new Promise(() => {})), timeoutMs: 5 }).decide({ state: {}, questions: {} })).rejects.toBeInstanceOf(DecisionTimeoutError); }
   finally { clearInterval(keepAlive); }
  });
- it('preserves caller cancellation', async () => {
+ it('preserves caller cancellation and detaches from the caller', async () => {
   const abort = new AbortController(); const error = new Error('cancel');
-  const promise = createDecisionClient({ client: make(() => new Promise(() => {})) }).decide({ state: {}, questions: {}, signal: abort.signal });
+  let signal: AbortSignal | undefined;
+  const promise = createDecisionClient({ client: make(request => {
+   signal = request.signal;
+   return new Promise(() => {});
+  }) }).decide({ state: {}, questions: {}, signal: abort.signal });
   abort.abort(error); await expect(promise).rejects.toBe(error);
+  expect(signal?.reason).toBe(error);
+  expect(getEventListeners(abort.signal, 'abort')).toHaveLength(0);
+ });
+ it.each([false, true])('clears its timer and detaches on failure=%s', async failure => {
+  vi.useFakeTimers();
+  try {
+   const source = new AbortController();
+   const error = new Error('upstream failed');
+   const client = make(async () => {
+    if (failure) throw error;
+    return { content: '{"answers":{}}', stopReason: 'end_turn' };
+   });
+   const result = createDecisionClient({ client }).decide({ state: {}, questions: {}, signal: source.signal });
+   if (failure) await expect(result).rejects.toBe(error);
+   else await expect(result).resolves.toMatchObject({ answers: {} });
+   expect(vi.getTimerCount()).toBe(0);
+   expect(getEventListeners(source.signal, 'abort')).toHaveLength(0);
+  }
+  finally { vi.useRealTimers(); }
+ });
+ it('signals a TimeoutError, reports DecisionTimeoutError, and detaches', async () => {
+  vi.useFakeTimers();
+  try {
+   const source = new AbortController();
+   let signal: AbortSignal | undefined;
+   const client = make(request => { signal = request.signal; return new Promise(() => {}); });
+   const result = createDecisionClient({ client, timeoutMs: 15 }).decide({ state: {}, questions: {}, signal: source.signal });
+   const rejection = expect(result).rejects.toBeInstanceOf(DecisionTimeoutError);
+   await vi.advanceTimersByTimeAsync(15);
+   await rejection;
+   expect(signal?.reason).toMatchObject({ name: 'TimeoutError', message: 'The operation was aborted due to timeout' });
+   expect(source.signal.aborted).toBe(false);
+   expect(getEventListeners(source.signal, 'abort')).toHaveLength(0);
+   expect(vi.getTimerCount()).toBe(0);
+  }
+  finally { vi.useRealTimers(); }
  });
 });

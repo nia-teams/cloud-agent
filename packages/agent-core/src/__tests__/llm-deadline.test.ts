@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentRuntimeConfig } from '../types.js';
 import { setFlagsFromString } from 'node:v8';
@@ -93,8 +94,11 @@ describe('runtime enforces the existing per-call deadline', () => {
         const call = pendingCall(10000, controller.signal);
         try {
             await call.ready;
-            controller.abort();
+            const reason = new Error('caller cancelled');
+            controller.abort(reason);
             expect(await within(call.running)).toBe(true);
+            expect(call.request().signal?.reason).toBe(reason);
+            expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
             expect(call.usage.entries[0].exitKind).toBe('aborted');
             expect(call.echo.calls).toHaveLength(0);
         }
@@ -102,6 +106,18 @@ describe('runtime enforces the existing per-call deadline', () => {
             call.resolve({ content: 'late', stopReason: 'end_turn' });
             await call.running;
         }
+    });
+    it('detaches the caller when an event callback throws before the model call', async () => {
+        const controller = new AbortController();
+        const client = new MockLLMClient([]);
+        const runtime = new AgentRuntime({ store: new MemoryStore([userEvent('start')]) });
+        const error = new Error('event callback failed');
+        await expect(runtime.run({
+            client, systemPrompt: '', tools: [], abortSignal: controller.signal,
+            onEvent() { throw error; },
+        })).rejects.toBe(error);
+        expect(client.calls).toHaveLength(0);
+        expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
     });
     it('keeps the deadline source alive through garbage collection', async () => {
         setFlagsFromString('--expose_gc');

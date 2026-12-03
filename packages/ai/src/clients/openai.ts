@@ -1,3 +1,4 @@
+import { STREAM_CLOSED, withStreamTransport } from '../abort.js';
 import { OpenAIAdapter } from '../adapters/openai.js';
 import { chatCompletionsAudioFormat, parseMediaUrl, unsupportedMedia } from '../adapters/media.js';
 import type { ResolvedMediaPart } from '../protocol/types.js';
@@ -51,8 +52,9 @@ export async function readBoundedErrorBody(response: Response, signal?: AbortSig
     let body = '';
     let truncated = false;
     const abort = () => { void reader.cancel(signal?.reason).catch(() => { }); };
-    signal?.addEventListener('abort', abort, { once: true });
     try {
+        signal?.throwIfAborted();
+        signal?.addEventListener('abort', abort, { once: true });
         while (length <= MAX_UPSTREAM_ERROR_BODY_LENGTH) {
             signal?.throwIfAborted();
             const { done, value } = await reader.read();
@@ -456,7 +458,7 @@ export class OpenAIClient implements ILLMClient {
                 params.thinking_budget = thinkingBudget;
         }
         if (onStreamDelta) {
-            return this.chatStreaming(params, onStreamDelta, signal);
+            return withStreamTransport(signal, transport => this.chatStreaming(params, onStreamDelta, transport, signal));
         }
         const { completion, upstreamRequestId } = await this.fetchChatCompletion(params, signal);
         return this.parseResponse(completion, { upstreamRequestId, upstreamCompletionId: completion.id ?? null });
@@ -546,18 +548,14 @@ export class OpenAIClient implements ILLMClient {
             upstreamRequestId: OpenAIClient.extractUpstreamRequestId(response),
         };
     }
-    private async chatStreaming(params: Record<string, unknown>, onStreamDelta: (delta: StreamDelta) => void, signal?: AbortSignal): Promise<LLMChatResponse> {
+    private async chatStreaming(params: Record<string, unknown>, onStreamDelta: (delta: StreamDelta) => void, transport: AbortController, signal?: AbortSignal): Promise<LLMChatResponse> {
         const body = {
             ...params,
             stream: true,
             stream_options: { include_usage: true },
             ...(this.includeUsageCost ? { usage: { include: true } } : {}),
         };
-        const transportController = new AbortController();
-        const transportSignal = signal
-            ? AbortSignal.any([signal, transportController.signal])
-            : transportController.signal;
-        const response = await this.createChatResponse(body, transportSignal, true);
+        const response = await this.createChatResponse(body, transport.signal, true);
         const upstreamRequestId = OpenAIClient.extractUpstreamRequestId(response);
         const controller = new AbortController();
         const events = _iterSSEMessages(response as never, controller);
@@ -565,7 +563,8 @@ export class OpenAIClient implements ILLMClient {
         let id = '';
         let reasoning = '';
         const reasoningDetails: unknown[] = [];
-        let sourceError: unknown;
+        // Keep the original rejection separately because the SDK wraps stream errors.
+        let sourceFailure: { reason: unknown } | undefined;
         let bridgeController: ReadableStreamDefaultController<Uint8Array>;
         let runner: ChatCompletionStream | undefined;
         let bridgeClosed = false;
@@ -573,8 +572,8 @@ export class OpenAIClient implements ILLMClient {
             upstreamRequestId, upstreamCompletionId: id || null,
         });
         const stopSource = () => {
-            controller.abort();
-            transportController.abort();
+            controller.abort(STREAM_CLOSED);
+            transport.abort(STREAM_CLOSED);
             void events.return(undefined).catch(() => { });
             void response.body?.cancel().catch(() => { });
         };
@@ -584,7 +583,7 @@ export class OpenAIClient implements ILLMClient {
                 bridgeClosed = true;
                 bridgeController.error(signal?.reason);
             }
-            runner?.abort();
+            runner?.controller.abort(signal?.reason);
         };
         const bridge = new ReadableStream<Uint8Array>({
             start(streamController) { bridgeController = streamController; },
@@ -664,7 +663,7 @@ export class OpenAIClient implements ILLMClient {
                     streamController.enqueue(encoder.encode(JSON.stringify({ ...chunk, id }) + '\n'));
                 }
                 catch (error) {
-                    sourceError = error;
+                    sourceFailure = { reason: error };
                     if (!bridgeClosed) {
                         bridgeClosed = true;
                         streamController.error(error);
@@ -674,7 +673,6 @@ export class OpenAIClient implements ILLMClient {
             },
             cancel() { bridgeClosed = true; stopSource(); },
         }, { highWaterMark: 0 });
-        signal?.addEventListener('abort', abort, { once: true });
         const streamedToolCalls = new Map<number, {
             id: string;
             name?: string;
@@ -683,6 +681,7 @@ export class OpenAIClient implements ILLMClient {
         }>();
         try {
             signal?.throwIfAborted();
+            signal?.addEventListener('abort', abort, { once: true });
             runner = ChatCompletionStream.fromReadableStream(bridge as never);
             runner.on('chunk', chunk => {
                 try {
@@ -761,7 +760,7 @@ export class OpenAIClient implements ILLMClient {
                     }
                 }
                 catch (error) {
-                    sourceError = error;
+                    sourceFailure = { reason: error };
                     throw error;
                 }
             });
@@ -779,15 +778,15 @@ export class OpenAIClient implements ILLMClient {
         }
         catch (error) {
             signal?.throwIfAborted();
-            if (sourceError)
-                throw sourceError;
+            if (sourceFailure)
+                throw sourceFailure.reason;
             if (error instanceof MalformedToolArgumentsError)
                 throw error;
             throw protocolError('Invalid upstream message aggregation or tool call structure');
         }
         finally {
             signal?.removeEventListener('abort', abort);
-            runner?.abort();
+            runner?.controller.abort(STREAM_CLOSED);
             stopSource();
         }
     }
