@@ -9,9 +9,10 @@ export function parseMediaUrl(url: string): { type: 'url'; url: string } | { typ
     return { type: 'base64', media_type: dataUri[1], data: dataUri[2] };
 }
 
-export type ResponsesAudioFormat = 'mp3' | 'wav' | 'ogg' | 'm4a' | 'webm' | 'flac' | 'aac';
+const audioFormats = ['mp3', 'wav', 'ogg', 'm4a', 'webm', 'flac', 'aac'] as const;
+export type AudioFormat = typeof audioFormats[number];
 
-function audioFormat(mimeType: string): ResponsesAudioFormat | undefined {
+export function audioFormatFromMimeType(mimeType: string): AudioFormat {
     switch (mimeType.split(';', 1)[0].trim().toLowerCase()) {
         case 'audio/mpeg':
         case 'audio/mp3':
@@ -30,19 +31,14 @@ function audioFormat(mimeType: string): ResponsesAudioFormat | undefined {
         case 'audio/flac': return 'flac';
         case 'audio/aac': return 'aac';
     }
+    throw new Error(`Unsupported audio MIME type (supported formats: ${audioFormats.join(', ')})`);
 }
 
-export function responsesAudioFormat(mimeType: string): ResponsesAudioFormat {
-    const format = audioFormat(mimeType);
+export function audioFormatFromUrl(url: string): AudioFormat {
+    const extension = /\.([^./]+)$/.exec(new URL(url).pathname)?.[1].toLowerCase();
+    const format = audioFormats.find(candidate => candidate === extension);
     if (!format)
-        throw new Error('Responses native input audio requires MP3, WAV, OGG, M4A, WebM, FLAC, or AAC');
-    return format;
-}
-
-export function chatCompletionsAudioFormat(mimeType: string): 'mp3' | 'wav' {
-    const format = audioFormat(mimeType);
-    if (format !== 'mp3' && format !== 'wav')
-        throw new Error('Native input audio requires MP3 or WAV');
+        throw new Error(`Audio URL path has a missing or unsupported file extension (expected ${audioFormats.join(', ')})`);
     return format;
 }
 

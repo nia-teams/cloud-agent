@@ -199,7 +199,9 @@ const gemini = new GeminiClient({
 | Anthropic Messages | 图像放入 `tool_result.content`；PDF 作为同一条用户消息中的 `document` 块，紧跟在所有 `tool_result` 块之后。 |
 | Gemini GenerateContent | 工具结果暂不支持原生媒体。 |
 
-不支持的媒体类型会明确报错。对于 base64 音频，Chat Completions 支持 MP3 和 WAV；Responses 的工具输出与用户消息还支持 OGG、M4A、WebM、FLAC 和 AAC。具体支持情况还取决于所配置的模型和端点。
+不支持的媒体类型会明确报错。对于 base64 音频，Chat Completions 和 Responses 均可序列化 MP3、WAV、OGG、M4A、WebM、FLAC 和 AAC。原生媒体的实际支持情况取决于所配置的模型和端点。
+
+对于 Chat Completions 的音频 URL，`audioUrlFormat: "infer"`（默认）根据 URL 路径中的文件扩展名推断格式，不区分大小写。推断时忽略查询字符串和片段；扩展名缺失或不受支持时会报错。如果端点要求发送音频 URL 时省略 `input_audio.format`，请在 `OpenAIClient`（或使用 `protocol: "openai-completions"` 的 `createClient`）中设置 `audioUrlFormat: "omit"`。此选项不影响 base64 音频。
 
 ## 三层 Fallback（`withFallback`）
 

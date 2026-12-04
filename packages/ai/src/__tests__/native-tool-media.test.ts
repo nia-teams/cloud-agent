@@ -53,14 +53,73 @@ describe('native tool-result wire serialization', () => {
         ]);
         expect(bodies[0].messages).toHaveLength(5);
     });
-    it.each(['tool', 'event'] as const)('rejects OGG base64 audio on Chat Completions %s messages', async (type) => {
+    it.each([
+        ['audio/mpeg', 'mp3'],
+        ['audio/wav', 'wav'],
+        ['audio/ogg', 'ogg'],
+        ['audio/mp4', 'm4a'],
+        ['audio/webm', 'webm'],
+        ['audio/flac', 'flac'],
+        ['audio/aac', 'aac'],
+    ])('serializes Chat Completions %s base64 audio as %s', async (mimeType, format) => {
+        const { bodies } = capture({ choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] });
+        const messages = batch([{ type: 'audio', url: `data:${mimeType};base64,aGVsbG8=` }], []);
+        await new OpenAIClient(options).chat({ messages });
+        expect(bodies[0].messages[3]).toStrictEqual({ role: 'user', content: [
+            { type: 'input_audio', input_audio: { data: 'aGVsbG8=', format } },
+        ] });
+    });
+    it.each(['tool', 'event'] as const)('rejects unsupported base64 audio MIME types on Chat Completions %s messages', async (type) => {
         const { fetch } = capture({});
-        const resolvedMedia: ResolvedMediaPart[] = [{ type: 'audio', url: 'data:audio/ogg;base64,aGVsbG8=' }];
+        const resolvedMedia: ResolvedMediaPart[] = [{ type: 'audio', url: 'data:audio/aiff;base64,aGVsbG8=' }];
         const messages: OutboundAgentMessage[] = type === 'tool' ? batch(resolvedMedia, []) : [
             { type: 'event', eventType: 'user', content: 'Listen', timestamp, resolvedMedia },
         ];
-        await expect(new OpenAIClient(options).chat({ messages })).rejects.toThrow('Native input audio requires MP3 or WAV');
+        await expect(new OpenAIClient(options).chat({ messages })).rejects.toThrow('Unsupported audio MIME type');
         expect(fetch).not.toHaveBeenCalled();
+    });
+    it.each([
+        ['https://oss.example.com/a/b/voice.wav', 'wav'],
+        ['https://oss.example.com/a/b/voice.mp3', 'mp3'],
+        ['https://oss.example.com/a/b/voice.m4a', 'm4a'],
+        ['https://oss.example.com/a/b/voice.ogg', 'ogg'],
+        ['https://oss.example.com/a/b/voice.flac', 'flac'],
+        ['https://oss.example.com/a/b/voice.aac', 'aac'],
+        ['https://oss.example.com/a/b/voice.webm', 'webm'],
+        ['https://oss.example.com/a/b/voice.WAV#voice.mp3', 'wav'],
+        ['https://oss.example.com/a/b/voice.wav?OSSAccessKeyId=x&Signature=y', 'wav'],
+    ])('infers the Chat Completions audio format from %s', async (url, format) => {
+        const { bodies } = capture({ choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] });
+        await new OpenAIClient(options).chat({ messages: batch([{ type: 'audio', url }], []) });
+        expect(bodies[0].messages[3]).toStrictEqual({ role: 'user', content: [
+            { type: 'input_audio', input_audio: { data: url, format } },
+        ] });
+    });
+    it.each([
+        'https://oss.example.com/a/b/voice',
+        'https://oss.example.com/a/b/voice.aiff',
+        'https://oss.example.com/a.wav/voice?filename=voice.mp3',
+    ])('rejects Chat Completions audio URLs with no supported path extension (%s)', async (url) => {
+        const { fetch } = capture({});
+        await expect(new OpenAIClient(options).chat({ messages: batch([{ type: 'audio', url }], []) }))
+            .rejects.toThrow('Audio URL path has a missing or unsupported file extension');
+        expect(fetch).not.toHaveBeenCalled();
+    });
+    it.each([
+        'https://oss.example.com/a/b/voice',
+        'https://oss.example.com/a/b/voice.wav',
+    ])('omits format for Chat Completions URL audio only (%s)', async (url) => {
+        const { bodies } = capture({ choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] });
+        const messages: OutboundAgentMessage[] = [{ type: 'event', eventType: 'user', content: 'Listen', timestamp, resolvedMedia: [
+            { type: 'audio', url },
+            { type: 'audio', url: 'data:audio/flac;base64,aGVsbG8=' },
+        ] }];
+        await new OpenAIClient({ ...options, audioUrlFormat: 'omit' }).chat({ messages });
+        expect(bodies[0].messages).toStrictEqual([{ role: 'user', content: [
+            { type: 'text', text: 'Listen' },
+            { type: 'input_audio', input_audio: { data: url } },
+            { type: 'input_audio', input_audio: { data: 'aGVsbG8=', format: 'flac' } },
+        ] }]);
     });
     it.each(uris.pdf)('rejects PDF before sending OpenAI Chat Completions requests (%s)', async (url) => {
         const { fetch } = capture({});
@@ -114,6 +173,12 @@ describe('native tool-result wire serialization', () => {
             { type: 'function_call_output', call_id: 'b', output: 'Result b' },
             { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Listen' }, expectedAudio] },
         ]);
+    });
+    it('rejects unsupported base64 audio MIME types before sending Responses requests', async () => {
+        const { fetch } = capture({});
+        const messages = batch([{ type: 'audio', url: 'data:audio/aiff;base64,aGVsbG8=' }], []);
+        await expect(new ResponsesClient(options).chat({ messages })).rejects.toThrow('Unsupported audio MIME type');
+        expect(fetch).not.toHaveBeenCalled();
     });
     it('preserves a string Responses output for video-only results', async () => {
         const { bodies } = capture({ id: 'response', status: 'completed', output: [] });

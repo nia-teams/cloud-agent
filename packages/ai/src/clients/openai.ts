@@ -1,6 +1,6 @@
 import { STREAM_CLOSED, withStreamTransport } from '../abort.js';
 import { OpenAIAdapter } from '../adapters/openai.js';
-import { chatCompletionsAudioFormat, parseMediaUrl, unsupportedMedia } from '../adapters/media.js';
+import { audioFormatFromMimeType, audioFormatFromUrl, parseMediaUrl, unsupportedMedia, type AudioFormat } from '../adapters/media.js';
 import type { ResolvedMediaPart } from '../protocol/types.js';
 import { MalformedToolArgumentsError, type UpstreamRequestMeta } from '../malformed-tool-arguments.js';
 export { MalformedToolArgumentsError, type UpstreamRequestMeta } from '../malformed-tool-arguments.js';
@@ -165,12 +165,15 @@ export interface OpenAIClientOptions {
     reasoningFormat?: 'openai' | 'reasoning_object' | 'thinking_object' | 'enable_thinking' | 'thinking_budget' | 'chat_template_kwargs';
     /** Some thinking_object endpoints disable thinking by omitting the extension. */
     omitDisabledThinking?: boolean;
+    /** Infer input_audio.format from the URL path (default), or omit it for URL audio. */
+    audioUrlFormat?: 'infer' | 'omit';
     httpProxy?: string;
     dispatcher?: Dispatcher;
     includeUsageCost?: boolean;
     extraHeaders?: Record<string, string>;
     defaults?: ChatDefaults;
 }
+type AudioUrlFormat = NonNullable<OpenAIClientOptions['audioUrlFormat']>;
 export interface OpenAITextBlock {
     type: 'text';
     text: string;
@@ -212,7 +215,7 @@ export interface AnthropicBase64DocumentBlock {
 }
 type OpenAIMediaBlock = OpenAIImageUrlBlock | {
     type: 'input_audio';
-    input_audio: { data: string; format: 'mp3' | 'wav' };
+    input_audio: { data: string; format?: AudioFormat };
 } | {
     type: 'video_url';
     video_url: { url: string };
@@ -286,23 +289,25 @@ function normalizeMessages(messages: readonly OpenAIMessageParam[]): OpenAIMessa
         return { ...message, content };
     });
 }
-function mediaBlock(part: ResolvedMediaPart): OpenAIMediaBlock {
+function mediaBlock(part: ResolvedMediaPart, audioUrlFormat: AudioUrlFormat): OpenAIMediaBlock {
     if (part.type === 'pdf')
         throw unsupportedMedia('OpenAI Chat Completions', part.type);
     const source = parseMediaUrl(part.url);
     switch (part.type) {
         case 'image': return { type: 'image_url', image_url: { url: part.url } };
         case 'video': return { type: 'video_url', video_url: { url: part.url } };
-        case 'audio': return {
-            type: 'input_audio',
-            // Compatible URL endpoints use the audio URL as data with an MP3 format marker.
-            input_audio: source.type === 'url'
-                ? { data: source.url, format: 'mp3' }
-                : { data: source.data, format: chatCompletionsAudioFormat(source.media_type) },
-        };
+        case 'audio': {
+            if (source.type === 'base64') {
+                return { type: 'input_audio', input_audio: { data: source.data, format: audioFormatFromMimeType(source.media_type) } };
+            }
+            const inputAudio = audioUrlFormat === 'omit'
+                ? { data: source.url }
+                : { data: source.url, format: audioFormatFromUrl(source.url) };
+            return { type: 'input_audio', input_audio: inputAudio };
+        }
     }
 }
-function serializeResolvedMedia(messages: OpenAIMessageParam[]): OpenAIMessageParam[] {
+function serializeResolvedMedia(messages: OpenAIMessageParam[], audioUrlFormat: AudioUrlFormat): OpenAIMessageParam[] {
     if (!messages.some(message => message.resolvedMedia?.length))
         return messages;
     const result: OpenAIMessageParam[] = [];
@@ -316,7 +321,7 @@ function serializeResolvedMedia(messages: OpenAIMessageParam[]): OpenAIMessagePa
     for (const { resolvedMedia, ...message } of messages) {
         if (message.role !== 'tool')
             flush();
-        const blocks = resolvedMedia?.map(mediaBlock) ?? [];
+        const blocks = resolvedMedia?.map(part => mediaBlock(part, audioUrlFormat)) ?? [];
         if (message.role === 'tool') {
             for (const block of blocks)
                 queued.push(block);
@@ -360,6 +365,7 @@ export class OpenAIClient implements ILLMClient {
     private supportsReasoningEffort: boolean;
     private reasoningFormat?: OpenAIClientOptions['reasoningFormat'];
     private omitDisabledThinking: boolean;
+    private readonly audioUrlFormat: AudioUrlFormat;
     private baseURL?: string;
     private apiKey: string;
     private proxyAgent?: Dispatcher;
@@ -379,6 +385,7 @@ export class OpenAIClient implements ILLMClient {
         this.supportsReasoningEffort = options.supportsReasoningEffort ?? false;
         this.reasoningFormat = options.reasoningFormat;
         this.omitDisabledThinking = options.omitDisabledThinking ?? false;
+        this.audioUrlFormat = options.audioUrlFormat ?? 'infer';
         this.baseURL = options.baseURL;
         this.apiKey = options.apiKey;
     }
@@ -394,7 +401,7 @@ export class OpenAIClient implements ILLMClient {
         if (systemPrompt) {
             openaiMessages.push({ role: 'system', content: systemPrompt });
         }
-        openaiMessages.push(...serializeResolvedMedia(normalizeMessages(providerMessages as OpenAIMessageParam[])));
+        openaiMessages.push(...serializeResolvedMedia(normalizeMessages(providerMessages as OpenAIMessageParam[]), this.audioUrlFormat));
         const modelLc = this.model.toLowerCase();
         const isQwen = modelLc.startsWith('qwen');
         if (isQwen) {
