@@ -657,7 +657,7 @@ export class OpenAIClient implements ILLMClient {
                         if (typeof delta !== 'object' || Array.isArray(delta)) {
                             throw protocolError('Invalid upstream delta shape');
                         }
-                        if (delta.tool_calls !== undefined && !Array.isArray(delta.tool_calls)) {
+                        if (delta.tool_calls != null && !Array.isArray(delta.tool_calls)) {
                             throw protocolError('Invalid upstream tool call structure');
                         }
                         for (const tool of delta.tool_calls ?? []) {

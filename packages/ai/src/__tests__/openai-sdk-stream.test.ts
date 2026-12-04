@@ -621,4 +621,21 @@ describe('streamed tool input lifecycle', () => {
         expect(tools.filter(delta => delta.type === 'tool_input_start')).toHaveLength(1);
         expect(tools.filter(delta => delta.type === 'tool_input_delta').map(delta => delta.partialJson).join('')).toBe('{"action":"terminal_list"}');
     });
+    it('treats null delta.tool_calls and null continuation id/name as omitted while still rejecting non-array tool_calls', async () => {
+        const deltas: StreamDelta[] = [];
+        mockSse(wire([
+            chunk({ content: '', reasoning_content: 'thinking...', tool_calls: null }),
+            chunk({ tool_calls: [{ index: 0, id: 'call-null-compat', type: 'function', function: { name: 'read', arguments: '' } }] }),
+            chunk({ tool_calls: [{ index: 0, id: null, type: 'function', function: { name: null, arguments: '{"url":"https://example.com/a.wav"}' } }] }),
+            chunk({ content: '', tool_calls: null }, 'tool_calls'),
+        ]));
+        const response = await makeClient().chat(request({ onStreamDelta: delta => deltas.push(delta) }));
+        expect(response.reasoning).toBe('thinking...');
+        expect(response.toolCalls).toStrictEqual([{ id: 'call-null-compat', name: 'read', arguments: '{"url":"https://example.com/a.wav"}' }]);
+        expect(deltas.filter(delta => delta.type === 'tool_input_start')).toHaveLength(1);
+        expect(deltas.filter(delta => delta.type === 'tool_input_delta').map(delta => delta.partialJson).join('')).toBe('{"url":"https://example.com/a.wav"}');
+
+        mockSse(wire([chunk({ tool_calls: 'not-an-array' }), chunk({}, 'stop')]));
+        await expect(makeClient().chat(request())).rejects.toThrow('Invalid upstream tool call structure');
+    });
 });
