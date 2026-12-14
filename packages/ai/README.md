@@ -150,7 +150,7 @@ const openai = new OpenAIClient({
 
 ### 3. OpenAI Responses (`openai-responses`)
 
-`ResponsesClient` sends function tools with `strict: false` and preserves the supplied JSON Schema.
+`ResponsesClient` sends function tools with `strict: false` and preserves the supplied JSON Schema. Set `webSearch: true` or pass a `ResponsesWebSearchConfig` (`allowedDomains`, `userLocation`, `searchContextSize`, `includeSources`) to enable native OpenAI Responses `web_search`; native `web_search` is an OpenAI Responses endpoint capability that compatible endpoints may ignore or reject. Server-executed `web_search_call` items are returned in `response.serverToolCalls` without entering `toolCalls` or emitting `StreamDelta` events. `ResponsesClient` also strips private-use citation markup (`\uE200...\uE201`) from text, reasoning, and tool arguments.
 
 ```ts
 import { ResponsesClient } from "@nia-teams/ai";
@@ -161,6 +161,11 @@ const responses = new ResponsesClient({
   baseURL: "https://api.moonshot.ai/v1", // defaults to https://api.openai.com/v1
   supportsThinking: true,
   promptCacheKey: "session-1", // sets request body prompt_cache_key
+  webSearch: {
+    allowedDomains: ["nodejs.org", "typescriptlang.org"],
+    searchContextSize: "medium",
+    includeSources: true, // adds "web_search_call.action.sources" to request include[]
+  },
   defaults: {
     effort: "high",
     maxOutputTokens: 16_384,
@@ -279,6 +284,7 @@ Trigger rules and boundaries:
 
 - `content`: `string | null`
 - `toolCalls`: `LLMToolCall[] | undefined` (`id`, `name`, `arguments`, optional `malformedError`)
+- `serverToolCalls`: `ServerToolCall[] | undefined` (server-executed tool calls such as OpenAI Responses `web_search_call`, kept separate from `toolCalls`)
 - `stopReason`: `"end_turn" | "tool_use" | "max_tokens" | "refusal" | "error"`
 - `usage`: `{ promptTokens, completionTokens, contextTokens?, reasoningTokens?, cachedTokens?, cacheCreationTokens?, usdCost? }`
 - `timings` (streaming Anthropic calls): `{ ttftMs, generateMs, outputTokensPerSec? }`

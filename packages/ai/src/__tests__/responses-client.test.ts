@@ -614,4 +614,418 @@ describe('ResponsesClient (/v1/responses)', () => {
             { type: 'function_call_output', call_id: 'call_3', output: 'published' },
         ]);
     });
+    describe('native web_search configuration and web_search_call parsing', () => {
+        it.each([false, true])('sends minimal { type: "web_search" } when webSearch: true even with no function tools (stream=%s)', async (stream) => {
+            let sent: Record<string, any> = {};
+            vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+                sent = JSON.parse(init.body as string);
+                const response = {
+                    id: 'resp_ws_min',
+                    status: 'completed',
+                    output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done' }] }],
+                };
+                return stream
+                    ? sseResponse([{ data: { type: 'response.completed', response } }])
+                    : Response.json(response);
+            }));
+            const client = new ResponsesClient({
+                apiKey: 'test',
+                model: 'gpt-5.4',
+                baseURL: 'https://api.example/v1',
+                webSearch: true,
+            });
+            await client.chat({
+                messages: canonicalFixture([{ role: 'user', content: 'Latest news?' }]),
+                ...(stream ? { onStreamDelta: () => { } } : {}),
+            });
+            expect(sent.tools).toEqual([{ type: 'web_search' }]);
+            expect(Object.keys(sent.tools[0])).toEqual(['type']);
+            expect(sent.tool_choice).toBe('auto');
+            expect(sent.include).toEqual(['reasoning.encrypted_content']);
+        });
+
+        it('serializes full ResponsesWebSearchConfig, merges with function tools, includes sources, and preserves web_search on toolChoice="none"', async () => {
+            const bodies: Array<Record<string, any>> = [];
+            vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+                bodies.push(JSON.parse(init.body as string));
+                return Response.json({
+                    id: 'resp_ws_cfg',
+                    status: 'completed',
+                    output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
+                });
+            }));
+            const client = new ResponsesClient({
+                apiKey: 'test',
+                model: 'gpt-5.4',
+                baseURL: 'https://api.example/v1',
+                webSearch: {
+                    allowedDomains: ['nodejs.org', 'typescriptlang.org'],
+                    userLocation: {
+                        type: 'approximate',
+                        country: 'US',
+                        city: 'San Francisco',
+                        region: 'California',
+                        timezone: 'America/Los_Angeles',
+                    },
+                    searchContextSize: 'high',
+                    includeSources: true,
+                },
+            });
+            const fnTools = [
+                {
+                    name: 'lookup',
+                    description: 'Look up local item',
+                    inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+                },
+            ];
+            await client.chat({
+                messages: canonicalFixture([{ role: 'user', content: 'Search docs' }]),
+                tools: fnTools,
+            });
+            await client.chat({
+                messages: canonicalFixture([{ role: 'user', content: 'Summarize without tools' }]),
+                tools: fnTools,
+                toolChoice: 'none',
+            });
+            await client.chat({
+                messages: canonicalFixture([{ role: 'user', content: 'No fn tools, toolChoice none' }]),
+                toolChoice: 'none',
+            });
+
+            const expectedWsTool = {
+                type: 'web_search',
+                filters: { allowed_domains: ['nodejs.org', 'typescriptlang.org'] },
+                user_location: {
+                    type: 'approximate',
+                    country: 'US',
+                    city: 'San Francisco',
+                    region: 'California',
+                    timezone: 'America/Los_Angeles',
+                },
+                search_context_size: 'high',
+            };
+            expect(bodies[0]!.tools).toEqual([
+                {
+                    type: 'function',
+                    name: 'lookup',
+                    description: 'Look up local item',
+                    parameters: fnTools[0]!.inputSchema,
+                    strict: false,
+                },
+                expectedWsTool,
+            ]);
+            expect(bodies[0]!.tool_choice).toBe('auto');
+            expect(bodies[0]!.include).toEqual(['reasoning.encrypted_content', 'web_search_call.action.sources']);
+
+            expect(bodies[1]!.tools).toEqual(bodies[0]!.tools);
+            expect(bodies[1]!.tool_choice).toBe('none');
+
+            expect(bodies[2]!.tools).toEqual([expectedWsTool]);
+            expect(bodies[2]!.tool_choice).toBe('none');
+        });
+
+        it('omits filters when allowedDomains is empty and omits tools/sources when webSearch is false', async () => {
+            const bodies: Array<Record<string, any>> = [];
+            vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+                bodies.push(JSON.parse(init.body as string));
+                return Response.json({
+                    id: 'resp_ws_edge',
+                    status: 'completed',
+                    output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
+                });
+            }));
+
+            const emptyDomainsClient = new ResponsesClient({
+                apiKey: 'test',
+                model: 'gpt-5.4',
+                baseURL: 'https://api.example/v1',
+                webSearch: { allowedDomains: [] },
+            });
+            await emptyDomainsClient.chat({
+                messages: canonicalFixture([{ role: 'user', content: 'Hi' }]),
+            });
+            expect(bodies[0]!.tools).toEqual([{ type: 'web_search' }]);
+            expect(bodies[0]!.tools[0]).not.toHaveProperty('filters');
+            expect(bodies[0]!.include).toEqual(['reasoning.encrypted_content']);
+
+            const disabledClient = new ResponsesClient({
+                apiKey: 'test',
+                model: 'gpt-5.4',
+                baseURL: 'https://api.example/v1',
+                webSearch: false,
+            });
+            await disabledClient.chat({
+                messages: canonicalFixture([{ role: 'user', content: 'Hi' }]),
+            });
+            expect(bodies[1]).not.toHaveProperty('tools');
+            expect(bodies[1]).not.toHaveProperty('tool_choice');
+            expect(bodies[1]!.include).toEqual(['reasoning.encrypted_content']);
+        });
+
+        it.each([
+            { label: 'non-streaming', stream: false, viaDoneItemsOnly: false },
+            { label: 'streaming (completed.output)', stream: true, viaDoneItemsOnly: false },
+            { label: 'streaming (output_item.done only)', stream: true, viaDoneItemsOnly: true },
+        ])('parses web_search_call into serverToolCalls without touching toolCalls or StreamDelta ($label)', async ({ stream, viaDoneItemsOnly }) => {
+            const wsItem1 = {
+                id: 'ws_1',
+                type: 'web_search_call',
+                status: 'completed',
+                action: {
+                    type: 'search',
+                    query: 'TypeScript 5.8 release notes',
+                    sources: [
+                        { type: 'url', url: 'https://www.typescriptlang.org/docs/', title: 'TypeScript Docs' },
+                        { type: 'url', url: 'https://devblogs.microsoft.com/typescript/' },
+                        { type: 'url', url: '   ', title: 'Invalid blank url' },
+                        { type: 'url', title: 'Missing url' },
+                        null,
+                    ],
+                },
+            };
+            const wsItem2 = {
+                id: 'ws_2',
+                type: 'web_search_call',
+                status: 'completed',
+                action: {
+                    type: 'find_in_page',
+                    url: 'https://www.typescriptlang.org/docs/',
+                    pattern: 'isolatedDeclarations',
+                    sources: [{ url: '' }],
+                },
+            };
+            const msgItem = {
+                id: 'msg_1',
+                type: 'message',
+                role: 'assistant',
+                content: [{ type: 'output_text', text: 'TypeScript 5.8 is available.' }],
+            };
+
+            vi.stubGlobal('fetch', vi.fn(async () => {
+                if (!stream) {
+                    return Response.json({
+                        id: 'resp_ws_parse',
+                        status: 'completed',
+                        output: [wsItem1, wsItem2, msgItem],
+                        usage: { input_tokens: 100, output_tokens: 20 },
+                    });
+                }
+                return sseResponse([
+                    { event: 'response.created', data: { type: 'response.created', response: { id: 'resp_ws_parse', status: 'in_progress' } } },
+                    { event: 'response.output_item.added', data: { type: 'response.output_item.added', output_index: 0, item: { id: 'ws_1', type: 'web_search_call', status: 'in_progress' } } },
+                    { event: 'response.web_search_call.in_progress', data: { type: 'response.web_search_call.in_progress', output_index: 0, item_id: 'ws_1' } },
+                    { event: 'response.web_search_call.searching', data: { type: 'response.web_search_call.searching', output_index: 0, item_id: 'ws_1' } },
+                    { event: 'response.web_search_call.completed', data: { type: 'response.web_search_call.completed', output_index: 0, item_id: 'ws_1' } },
+                    { event: 'response.output_item.done', data: { type: 'response.output_item.done', output_index: 0, item: wsItem1 } },
+                    { event: 'response.output_item.done', data: { type: 'response.output_item.done', output_index: 1, item: wsItem2 } },
+                    { event: 'response.output_text.delta', data: { type: 'response.output_text.delta', output_index: 2, content_index: 0, delta: 'TypeScript 5.8 is available.' } },
+                    { event: 'response.output_item.done', data: { type: 'response.output_item.done', output_index: 2, item: msgItem } },
+                    {
+                        event: 'response.completed',
+                        data: {
+                            type: 'response.completed',
+                            response: {
+                                id: 'resp_ws_parse',
+                                status: 'completed',
+                                ...(viaDoneItemsOnly ? {} : { output: [wsItem1, wsItem2, msgItem] }),
+                                usage: { input_tokens: 100, output_tokens: 20 },
+                            },
+                        },
+                    },
+                ]);
+            }));
+
+            const deltas: Array<Record<string, unknown>> = [];
+            const client = new ResponsesClient({ apiKey: 'test', model: 'gpt-5.4', webSearch: true });
+            const res = await client.chat({
+                messages: canonicalFixture([{ role: 'user', content: 'Tell me about TS 5.8' }]),
+                ...(stream ? { onStreamDelta: (d) => deltas.push({ ...d }) } : {}),
+            });
+
+            expect(res.stopReason).toBe('end_turn');
+            expect(res.content).toBe('TypeScript 5.8 is available.');
+            expect(res.toolCalls).toBeUndefined();
+            expect(res.serverToolCalls).toEqual([
+                {
+                    id: 'ws_1',
+                    type: 'web_search',
+                    status: 'completed',
+                    action: {
+                        type: 'search',
+                        query: 'TypeScript 5.8 release notes',
+                        sources: [
+                            { url: 'https://www.typescriptlang.org/docs/', title: 'TypeScript Docs' },
+                            { url: 'https://devblogs.microsoft.com/typescript/' },
+                        ],
+                    },
+                },
+                {
+                    id: 'ws_2',
+                    type: 'web_search',
+                    status: 'completed',
+                    action: {
+                        type: 'find_in_page',
+                        url: 'https://www.typescriptlang.org/docs/',
+                        pattern: 'isolatedDeclarations',
+                    },
+                },
+            ]);
+            if (stream) {
+                expect(deltas).toEqual([{ type: 'text', content: 'TypeScript 5.8 is available.' }]);
+            }
+        });
+    });
+
+    describe('citation markup sanitization across all output paths', () => {
+        it('strips private-use citation markup in streaming text, thinking, and function_call arguments while preserving message replay items', async () => {
+            const rawReasoningItem = {
+                id: 'rs_cite_1',
+                type: 'reasoning',
+                encrypted_content: 'enc_payload_unchanged',
+                summary: [{ type: 'summary_text', text: 'Check\uE200cite\uE202turn0search0\uE201 facts.' }],
+            };
+            const rawMsgItem = {
+                id: 'msg_cite_1',
+                type: 'message',
+                role: 'assistant',
+                content: [{ type: 'output_text', text: 'Answer\uE200cite\uE202turn0search0\uE202turn0search1\uE201! Tail\uE200partial' }],
+            };
+            const rawFcItem = {
+                id: 'fc_cite_1',
+                type: 'function_call',
+                call_id: 'call_cite_1',
+                name: 'save_note',
+                arguments: '{"body":"saved\\uE200cite\\uE202turn0search0\\uE201","literal":"\\\\uE200cite\\\\uE202keep\\\\uE201"}',
+                status: 'completed',
+            };
+            const originalMsgText = rawMsgItem.content[0]!.text;
+            const originalFcArgs = rawFcItem.arguments;
+
+            vi.stubGlobal('fetch', vi.fn(async () => sseResponse([
+                { data: { type: 'response.created', response: { id: 'resp_stream_cite', status: 'in_progress' } } },
+                // Reasoning split across chunks
+                { data: { type: 'response.reasoning_summary_text.delta', output_index: 0, summary_index: 0, delta: 'Check\uE200ci' } },
+                { data: { type: 'response.reasoning_summary_text.delta', output_index: 0, summary_index: 0, delta: 'te\uE202turn0search0\uE201 facts.' } },
+                { data: { type: 'response.output_item.done', output_index: 0, item: rawReasoningItem } },
+                // Text split across chunks + unclosed tail flushed on output_text.done
+                { data: { type: 'response.output_text.delta', output_index: 1, content_index: 0, delta: 'Answer\uE200cite\uE202turn0' } },
+                { data: { type: 'response.output_text.delta', output_index: 1, content_index: 0, delta: 'search0\uE202turn0search1\uE201! Tail\uE200par' } },
+                { data: { type: 'response.output_text.delta', output_index: 1, content_index: 0, delta: 'tial' } },
+                { data: { type: 'response.output_text.done', output_index: 1, content_index: 0 } },
+                { data: { type: 'response.output_item.done', output_index: 1, item: rawMsgItem } },
+                // Function call arguments split across JSON escape backslash boundary
+                { data: { type: 'response.output_item.added', output_index: 2, item: { id: 'fc_cite_1', type: 'function_call', call_id: 'call_cite_1', name: 'save_note', arguments: '' } } },
+                { data: { type: 'response.function_call_arguments.delta', output_index: 2, delta: '{"body":"saved\\' } },
+                { data: { type: 'response.function_call_arguments.delta', output_index: 2, delta: 'uE200cite\\uE202turn0search0\\uE201","literal":"\\' } },
+                { data: { type: 'response.function_call_arguments.delta', output_index: 2, delta: '\\uE200cite\\\\uE202keep\\\\uE201"}' } },
+                { data: { type: 'response.output_item.done', output_index: 2, item: rawFcItem } },
+                {
+                    data: {
+                        type: 'response.completed',
+                        response: {
+                            id: 'resp_stream_cite',
+                            status: 'completed',
+                            output: [rawReasoningItem, rawMsgItem, rawFcItem],
+                        },
+                    },
+                },
+            ])));
+
+            const deltas: Array<Record<string, unknown>> = [];
+            const client = new ResponsesClient({ apiKey: 'test', model: 'gpt-5.4' });
+            const res = await client.chat({
+                messages: canonicalFixture([{ role: 'user', content: 'Go' }]),
+                onStreamDelta: (d) => deltas.push({ ...d }),
+            });
+
+            expect(res.reasoning).toBe('Check facts.');
+            expect(res.content).toBe('Answer! Tail\uE200partial');
+            expect(res.toolCalls).toHaveLength(1);
+            expect(JSON.parse(res.toolCalls![0]!.arguments)).toEqual({
+                body: 'saved',
+                literal: '\\uE200cite\\uE202keep\\uE201',
+            });
+
+            const streamedThinking = deltas.filter((d) => d.type === 'thinking').map((d) => d.content).join('');
+            const streamedText = deltas.filter((d) => d.type === 'text').map((d) => d.content).join('');
+            const streamedToolArgs = deltas.filter((d) => d.type === 'tool_input_delta').map((d) => d.partialJson).join('');
+            expect(streamedThinking).toBe('Check facts.');
+            expect(streamedText).toBe('Answer! Tail\uE200partial');
+            expect(JSON.parse(streamedToolArgs)).toEqual({
+                body: 'saved',
+                literal: '\\uE200cite\\uE202keep\\uE201',
+            });
+
+            // reasoningDetails preserves message replay items verbatim and cleans function_call arguments via sanitizedOutputItems
+            expect(res.reasoningDetails).toBeDefined();
+            const replayMsg = (res.reasoningDetails as Array<Record<string, any>>).find((i) => i.type === 'message');
+            const replayFc = (res.reasoningDetails as Array<Record<string, any>>).find((i) => i.type === 'function_call');
+            expect(replayMsg?.content).toEqual([{ type: 'output_text', text: originalMsgText }]);
+            expect(JSON.parse(replayFc?.arguments)).toEqual({
+                body: 'saved',
+                literal: '\\uE200cite\\uE202keep\\uE201',
+            });
+            expect(deltas.filter((d) => d.type === 'tool_input_start')).toHaveLength(1);
+            // Originals untouched
+            expect(rawMsgItem.content[0]!.text).toBe(originalMsgText);
+            expect(rawFcItem.arguments).toBe(originalFcArgs);
+        });
+
+        it('strips citation markup in non-streaming parseResponse and streaming fallback without deltas', async () => {
+            const responsePayload = {
+                id: 'resp_nonstream_cite',
+                status: 'completed',
+                output: [
+                    {
+                        id: 'rs_1',
+                        type: 'reasoning',
+                        encrypted_content: 'enc_ns',
+                        summary: [{ type: 'summary_text', text: 'Think\uE200cite\uE202s0\uE201ing' }],
+                    },
+                    {
+                        id: 'msg_1',
+                        type: 'message',
+                        role: 'assistant',
+                        content: [{ type: 'output_text', text: 'Result\uE200cite\uE202s0\uE202s1\uE201 \uE001' }],
+                    },
+                    {
+                        id: 'fc_1',
+                        type: 'function_call',
+                        call_id: 'call_ns_1',
+                        name: 'write_doc',
+                        arguments: '{"text":"hello\\ue200cite\\ue202s0\\ue201","items":["a\uE200cite\uE202s1\uE201"]}',
+                    },
+                ],
+            };
+
+            // Non-streaming
+            vi.stubGlobal('fetch', vi.fn(async () => Response.json(structuredClone(responsePayload))));
+            const client = new ResponsesClient({ apiKey: 'test', model: 'gpt-5.4' });
+            const nonStream = await client.chat({ messages: canonicalFixture([{ role: 'user', content: 'Hi' }]) });
+            expect(nonStream.reasoning).toBe('Thinking');
+            expect(nonStream.content).toBe('Result \uE001');
+            expect(JSON.parse(nonStream.toolCalls![0]!.arguments)).toEqual({ text: 'hello', items: ['a'] });
+            const nsReplayMsg = (nonStream.reasoningDetails as Array<Record<string, any>>).find((i) => i.type === 'message');
+            expect(nsReplayMsg?.content).toEqual([{ type: 'output_text', text: 'Result\uE200cite\uE202s0\uE202s1\uE201 \uE001' }]);
+            const nsReplayFc = (nonStream.reasoningDetails as Array<Record<string, any>>).find((i) => i.type === 'function_call');
+            expect(JSON.parse(nsReplayFc?.arguments)).toEqual({ text: 'hello', items: ['a'] });
+
+            // Streaming fallback path (zero deltas: reasoning/text from response.completed, function_call from output_item.done)
+            vi.stubGlobal('fetch', vi.fn(async () => sseResponse([
+                { data: { type: 'response.output_item.done', output_index: 2, item: structuredClone(responsePayload.output[2]) } },
+                { data: { type: 'response.completed', response: structuredClone(responsePayload) } },
+            ])));
+            const streamFallback = await client.chat({
+                messages: canonicalFixture([{ role: 'user', content: 'Hi' }]),
+                onStreamDelta: () => { },
+            });
+            expect(streamFallback.reasoning).toBe('Thinking');
+            expect(streamFallback.content).toBe('Result \uE001');
+            expect(JSON.parse(streamFallback.toolCalls![0]!.arguments)).toEqual({ text: 'hello', items: ['a'] });
+            const sfReplayMsg = (streamFallback.reasoningDetails as Array<Record<string, any>>).find((i) => i.type === 'message');
+            expect(sfReplayMsg?.content).toEqual([{ type: 'output_text', text: 'Result\uE200cite\uE202s0\uE202s1\uE201 \uE001' }]);
+            const sfReplayFc = (streamFallback.reasoningDetails as Array<Record<string, any>>).find((i) => i.type === 'function_call');
+            expect(JSON.parse(sfReplayFc?.arguments)).toEqual({ text: 'hello', items: ['a'] });
+        });
+    });
 });

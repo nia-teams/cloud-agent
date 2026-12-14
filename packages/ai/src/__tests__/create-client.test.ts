@@ -84,4 +84,33 @@ describe('wire factory', () => {
    vi.unstubAllEnvs();
   }
  });
+ it('forwards openai-responses webSearch options through createClient', async () => {
+  const fetch = vi.fn(async () => new Response(JSON.stringify({
+   id: 'resp_ws_factory',
+   status: 'completed',
+   output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
+  }), { headers: { 'Content-Type': 'application/json' } }));
+  vi.stubGlobal('fetch', fetch);
+  const client = createClient({
+   protocol: 'openai-responses',
+   apiKey: 'test-key',
+   model: 'gpt-5.4',
+   baseURL: 'https://mock.invalid/v1',
+   webSearch: {
+    allowedDomains: ['example.com'],
+    searchContextSize: 'low',
+    includeSources: true,
+   },
+  });
+  await client.chat({ messages: [{ type: 'event', eventType: 'user_message', content: 'hi', timestamp: new Date() }] });
+  const init = fetch.mock.calls[0]?.[1] as RequestInit | undefined;
+  const body = JSON.parse(String(init?.body));
+  expect(body.tools).toEqual([{
+   type: 'web_search',
+   filters: { allowed_domains: ['example.com'] },
+   search_context_size: 'low',
+  }]);
+  expect(body.tool_choice).toBe('auto');
+  expect(body.include).toEqual(['reasoning.encrypted_content', 'web_search_call.action.sources']);
+ });
 });

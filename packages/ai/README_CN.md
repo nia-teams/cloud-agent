@@ -150,7 +150,7 @@ const openai = new OpenAIClient({
 
 ### 3. OpenAI Responses（`openai-responses`）
 
-`ResponsesClient` 为函数工具发送 `strict: false`，并保留传入的 JSON Schema。
+`ResponsesClient` 为函数工具发送 `strict: false`，并保留传入的 JSON Schema。传入 `webSearch: true` 或 `ResponsesWebSearchConfig`（`allowedDomains`、`userLocation`、`searchContextSize`、`includeSources`）可启用 OpenAI Responses 原生 `web_search`（原生 `web_search` 为 OpenAI Responses 端点能力，兼容端点可能忽略或不支持）；服务端执行的 `web_search_call` 输出项会解析到 `response.serverToolCalls`，不混入 `toolCalls` 也不触发 `StreamDelta`。`ResponsesClient` 同时在流式与非流式正文、推理与工具参数中剥离私有引用标记（`\uE200...\uE201`）。
 
 ```ts
 import { ResponsesClient } from "@nia-teams/ai";
@@ -161,6 +161,11 @@ const responses = new ResponsesClient({
   baseURL: "https://api.moonshot.cn/v1", // 省略时默认为 https://api.openai.com/v1
   supportsThinking: true,
   promptCacheKey: "session-1", // 写入请求体 prompt_cache_key
+  webSearch: {
+    allowedDomains: ["nodejs.org", "typescriptlang.org"],
+    searchContextSize: "medium",
+    includeSources: true, // 在请求 include[] 中追加 "web_search_call.action.sources"
+  },
   defaults: {
     effort: "high",
     maxOutputTokens: 16_384,
@@ -279,6 +284,7 @@ const resilientClient = withFallback(primary, {
 
 - `content`：`string | null`
 - `toolCalls`：`LLMToolCall[] | undefined`（`id`、`name`、`arguments` 及可选 `malformedError`）
+- `serverToolCalls`：`ServerToolCall[] | undefined`（服务端执行的工具调用，如 OpenAI Responses `web_search_call`，与客户端 `toolCalls` 分离）
 - `stopReason`：`"end_turn" | "tool_use" | "max_tokens" | "refusal" | "error"`
 - `usage`：`{ promptTokens, completionTokens, contextTokens?, reasoningTokens?, cachedTokens?, cacheCreationTokens?, usdCost? }`
 - `timings`（Anthropic 流式调用）：`{ ttftMs, generateMs, outputTokensPerSec? }`

@@ -137,9 +137,27 @@ export interface LLMToolCall {
     arguments: string;
     malformedError?: string;
 }
+export interface ServerToolCallSource {
+    url: string;
+    title?: string;
+}
+export interface ServerToolCallAction {
+    type: string;
+    query?: string;
+    url?: string;
+    pattern?: string;
+    sources?: ServerToolCallSource[];
+}
+export interface ServerToolCall {
+    id: string;
+    type: 'web_search';
+    status?: string;
+    action?: ServerToolCallAction;
+}
 export interface LLMChatResponse {
     content: string | null;
     toolCalls?: LLMToolCall[];
+    serverToolCalls?: ServerToolCall[];
     reasoning?: string;
     reasoningSignature?: string;
     reasoningDetails?: unknown[];

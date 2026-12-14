@@ -6,8 +6,9 @@ import { _iterSSEMessages } from 'openai/streaming';
 import type { Dispatcher } from 'undici';
 import { createProxyDispatcher, getDefaultHttpDispatcher } from '../proxy-dispatcher.js';
 import { repairToolInputJson } from './tool-input-repair.js';
+import { CitationMarkupStreamSanitizer, stripCitationMarkup, stripCitationMarkupFromToolInput } from './citation-markup.js';
 import { MalformedToolArgumentsError, OpenAICompatibleHttpError, OpenAIStreamProtocolError, UpstreamStreamError, parseUpstreamErrorBodyMetadata, parseUpstreamErrorMetadata, readBoundedErrorBody, sanitizeUpstreamErrorBody, type AnthropicBase64DocumentBlock, type AnthropicBase64ImageBlock, type OpenAIFileBlock, type OpenAIImageUrlBlock, type OpenAITextBlock, type UpstreamRequestMeta, } from './openai.js';
-import type { ILLMClient, LLMChatRequest, LLMChatResponse, LLMToolCall, StreamDelta, ChatDefaults, } from '../types.js';
+import type { ILLMClient, LLMChatRequest, LLMChatResponse, LLMToolCall, ServerToolCall, ServerToolCallAction, ServerToolCallSource, StreamDelta, ChatDefaults, } from '../types.js';
 import { scopeLogger, type Logger } from '../logger.js';
 export type ResponsesInputContentPart = {
     type: 'input_text' | 'output_text';
@@ -145,6 +146,18 @@ interface OpenAIMessage {
     reasoning_content?: string;
     reasoning_details?: unknown[];
 }
+export interface ResponsesWebSearchConfig {
+    allowedDomains?: string[];
+    userLocation?: {
+        type: 'approximate';
+        country?: string;
+        city?: string;
+        region?: string;
+        timezone?: string;
+    };
+    searchContextSize?: 'low' | 'medium' | 'high';
+    includeSources?: boolean;
+}
 export interface ResponsesClientOptions {
     logger?: Logger;
     apiKey: string;
@@ -156,6 +169,7 @@ export interface ResponsesClientOptions {
     dispatcher?: Dispatcher;
     extraHeaders?: Record<string, string>;
     promptCacheKey?: string;
+    webSearch?: boolean | ResponsesWebSearchConfig;
     defaults?: ChatDefaults;
 }
 const VALID_CONFIGURATION_UPDATE_EFFORTS = Object.freeze([
@@ -307,11 +321,13 @@ export class ResponsesClient implements ILLMClient {
     private extraHeaders: Record<string, string>;
     private defaults: ChatDefaults;
     private readonly promptCacheKey?: string;
+    private readonly webSearch?: boolean | ResponsesWebSearchConfig;
     private readonly log: Logger;
     constructor(options: ResponsesClientOptions) {
         this.log = scopeLogger(options.logger, 'responses');
         this.apiKey = options.apiKey;
         this.promptCacheKey = options.promptCacheKey?.trim() || undefined;
+        this.webSearch = options.webSearch;
         this.model = options.model;
         this.baseURL = (options.baseURL || 'https://api.openai.com/v1').replace(/\/+$/, '');
         this.providerName = options.providerName || 'responses';
@@ -377,6 +393,20 @@ export class ResponsesClient implements ILLMClient {
         }
         return response;
     }
+    private buildWebSearchTool(): Record<string, unknown> | undefined {
+        if (!this.webSearch)
+            return undefined;
+        if (this.webSearch === true) {
+            return { type: 'web_search' as const };
+        }
+        const { allowedDomains, userLocation, searchContextSize } = this.webSearch;
+        return {
+            type: 'web_search' as const,
+            ...(allowedDomains?.length ? { filters: { allowed_domains: allowedDomains } } : {}),
+            ...(userLocation ? { user_location: userLocation } : {}),
+            ...(searchContextSize ? { search_context_size: searchContextSize } : {}),
+        };
+    }
     async chat(request: LLMChatRequest): Promise<LLMChatResponse> {
         const providerMessages = new OpenAIAdapter('responses').fromStorage(request.messages, '', this.model);
         const { tools, systemPrompt, onStreamDelta, signal } = request;
@@ -391,13 +421,18 @@ export class ResponsesClient implements ILLMClient {
                 content: [{ type: 'input_text', text: systemPrompt }],
             });
         }
-        const responsesTools = tools?.map((t) => ({
+        const functionTools = tools?.map((t) => ({
             type: 'function' as const,
             name: t.name,
             description: t.description,
             parameters: t.inputSchema as Record<string, unknown>,
             strict: false,
-        }));
+        })) ?? [];
+        const webSearchTool = this.buildWebSearchTool();
+        const responsesTools: Record<string, unknown>[] = [
+            ...functionTools,
+            ...(webSearchTool ? [webSearchTool] : []),
+        ];
         const thinkingEnabled = enableThinking !== false && this.supportsThinking && effort !== 'none';
         const reasoning = thinkingEnabled
             ? {
@@ -406,18 +441,22 @@ export class ResponsesClient implements ILLMClient {
             : effort === 'none'
                 ? { effort: 'none' as const }
                 : undefined;
+        const include: string[] = ['reasoning.encrypted_content'];
+        if (this.webSearch && typeof this.webSearch === 'object' && this.webSearch.includeSources) {
+            include.push('web_search_call.action.sources');
+        }
         const body: Record<string, unknown> = {
             model: this.model,
             input,
             max_output_tokens: maxTokens || 16384,
             store: false,
-            include: ['reasoning.encrypted_content'],
+            include,
         };
         if (this.promptCacheKey)
             body.prompt_cache_key = this.promptCacheKey;
         if (reasoning)
             body.reasoning = reasoning;
-        if (responsesTools && responsesTools.length > 0) {
+        if (responsesTools.length > 0) {
             body.tools = responsesTools;
             body.tool_choice = request.toolChoice === 'none' ? 'none' : 'auto';
         }
@@ -460,6 +499,54 @@ export class ResponsesClient implements ILLMClient {
         const unindexedDoneItems: ResponsesOutputItem[] = [];
         let completedOutputItems: ResponsesOutputItem[] | undefined;
         let lastFcOutputIndex = -1;
+        const textSanitizer = new CitationMarkupStreamSanitizer();
+        const reasoningSanitizer = new CitationMarkupStreamSanitizer();
+        const toolArgSanitizer = new CitationMarkupStreamSanitizer({ json: true });
+        const emitText = (chunk: string) => {
+            if (!chunk)
+                return;
+            content += chunk;
+            onStreamDelta({ type: 'text', content: chunk });
+        };
+        const emitReasoning = (chunk: string) => {
+            if (!chunk)
+                return;
+            reasoning += chunk;
+            onStreamDelta({ type: 'thinking', content: chunk });
+        };
+        const emitToolArgDelta = (outputIndex: number, chunk: string) => {
+            const call = functionCallsByIndex.get(outputIndex);
+            if (!call)
+                return;
+            if (call.call_id && call.name && !call.started) {
+                call.started = true;
+                onStreamDelta({
+                    type: 'tool_input_start',
+                    content: '',
+                    toolCallId: call.call_id,
+                    toolName: call.name,
+                });
+            }
+            if (!chunk)
+                return;
+            call.arguments += chunk;
+            if (call.call_id) {
+                onStreamDelta({
+                    type: 'tool_input_delta',
+                    content: chunk,
+                    toolCallId: call.call_id,
+                    toolName: call.name,
+                    partialJson: chunk,
+                });
+            }
+        };
+        const reasoningKey = (ev: Record<string, any>, evType: string) => {
+            const outputIndex = typeof ev.output_index === 'number' ? ev.output_index : 0;
+            const partIndex = typeof ev.summary_index === 'number'
+                ? ev.summary_index
+                : typeof ev.content_index === 'number' ? ev.content_index : 0;
+            return `${outputIndex}:${evType.includes('summary') ? 's' : 'r'}:${partIndex}`;
+        };
         const protocolError = (message: string) => new OpenAIStreamProtocolError(message, {
             upstreamRequestId,
             upstreamCompletionId: responseId || null,
@@ -518,9 +605,14 @@ export class ResponsesClient implements ILLMClient {
                     case 'response.output_text.delta': {
                         const delta = event.delta as string;
                         if (delta) {
-                            content += delta;
-                            onStreamDelta({ type: 'text', content: delta });
+                            const key = `${typeof event.output_index === 'number' ? event.output_index : 0}:${typeof event.content_index === 'number' ? event.content_index : 0}`;
+                            emitText(textSanitizer.push(key, delta));
                         }
+                        break;
+                    }
+                    case 'response.output_text.done': {
+                        const key = `${typeof event.output_index === 'number' ? event.output_index : 0}:${typeof event.content_index === 'number' ? event.content_index : 0}`;
+                        emitText(textSanitizer.flush(key));
                         break;
                     }
                     case 'response.refusal.delta': {
@@ -534,9 +626,13 @@ export class ResponsesClient implements ILLMClient {
                     case 'response.reasoning_text.delta': {
                         const delta = event.delta as string;
                         if (delta) {
-                            reasoning += delta;
-                            onStreamDelta({ type: 'thinking', content: delta });
+                            emitReasoning(reasoningSanitizer.push(reasoningKey(event, type), delta));
                         }
+                        break;
+                    }
+                    case 'response.reasoning_summary_text.done':
+                    case 'response.reasoning_text.done': {
+                        emitReasoning(reasoningSanitizer.flush(reasoningKey(event, type)));
                         break;
                     }
                     case 'response.output_item.added': {
@@ -571,27 +667,15 @@ export class ResponsesClient implements ILLMClient {
                     case 'response.function_call_arguments.delta': {
                         const delta = event.delta as string;
                         const outputIndex = typeof event.output_index === 'number' ? event.output_index : lastFcOutputIndex;
-                        const call = functionCallsByIndex.get(outputIndex);
-                        if (delta && call) {
-                            call.arguments += delta;
-                            if (call.call_id && call.name && !call.started) {
-                                call.started = true;
-                                onStreamDelta({
-                                    type: 'tool_input_start',
-                                    content: '',
-                                    toolCallId: call.call_id,
-                                    toolName: call.name,
-                                });
-                            }
-                            if (call.call_id) {
-                                onStreamDelta({
-                                    type: 'tool_input_delta',
-                                    content: delta,
-                                    toolCallId: call.call_id,
-                                    toolName: call.name,
-                                    partialJson: delta,
-                                });
-                            }
+                        if (delta && functionCallsByIndex.has(outputIndex)) {
+                            emitToolArgDelta(outputIndex, toolArgSanitizer.push(String(outputIndex), delta));
+                        }
+                        break;
+                    }
+                    case 'response.function_call_arguments.done': {
+                        const outputIndex = typeof event.output_index === 'number' ? event.output_index : lastFcOutputIndex;
+                        if (outputIndex >= 0) {
+                            emitToolArgDelta(outputIndex, toolArgSanitizer.flush(String(outputIndex)));
                         }
                         break;
                     }
@@ -605,16 +689,31 @@ export class ResponsesClient implements ILLMClient {
                             else {
                                 unindexedDoneItems.push(item as ResponsesOutputItem);
                             }
-                            if (item.type === 'function_call') {
+                            if (item.type === 'message') {
+                                for (const tail of textSanitizer.flushPrefix(outputIndex === undefined ? '' : `${outputIndex}:`)) {
+                                    emitText(tail);
+                                }
+                            }
+                            else if (item.type === 'reasoning') {
+                                for (const tail of reasoningSanitizer.flushPrefix(outputIndex === undefined ? '' : `${outputIndex}:`)) {
+                                    emitReasoning(tail);
+                                }
+                            }
+                            else if (item.type === 'function_call') {
                                 const callId = typeof item.call_id === 'string' ? item.call_id : '';
+                                let targetIndex = outputIndex;
                                 let target = outputIndex !== undefined ? functionCallsByIndex.get(outputIndex) : undefined;
                                 if (!target && callId) {
-                                    for (const fc of functionCallsByIndex.values()) {
+                                    for (const [idx, fc] of functionCallsByIndex.entries()) {
                                         if (fc.call_id === callId) {
                                             target = fc;
+                                            targetIndex = idx;
                                             break;
                                         }
                                     }
+                                }
+                                if (targetIndex !== undefined) {
+                                    emitToolArgDelta(targetIndex, toolArgSanitizer.flush(String(targetIndex)));
                                 }
                                 if (target) {
                                     if (typeof item.id === 'string' && item.id)
@@ -673,6 +772,11 @@ export class ResponsesClient implements ILLMClient {
         if (!sawTerminalEvent) {
             throw protocolError('Upstream Responses stream interrupted before terminal event');
         }
+        for (const tail of textSanitizer.flushAll().values()) emitText(tail);
+        for (const tail of reasoningSanitizer.flushAll().values()) emitReasoning(tail);
+        for (const [id, tail] of toolArgSanitizer.flushAll()) emitToolArgDelta(Number(id), tail);
+        if (refusalText)
+            refusalText = stripCitationMarkup(refusalText);
         const orderedOutputItems: ResponsesOutputItem[] = completedOutputItems && completedOutputItems.length > 0
             ? completedOutputItems
             : [
@@ -691,7 +795,9 @@ export class ResponsesClient implements ILLMClient {
                     if (Array.isArray(r.summary)) {
                         for (const s of r.summary) {
                             if (s?.type === 'summary_text' && typeof s.text === 'string' && s.text) {
-                                summaries.push(s.text);
+                                const cleaned = stripCitationMarkup(s.text);
+                                if (cleaned)
+                                    summaries.push(cleaned);
                             }
                         }
                     }
@@ -711,10 +817,10 @@ export class ResponsesClient implements ILLMClient {
                     if (Array.isArray(msg.content)) {
                         for (const part of msg.content) {
                             if (part?.type === 'output_text' && typeof part.text === 'string') {
-                                texts.push(part.text);
+                                texts.push(stripCitationMarkup(part.text));
                             }
                             else if (part?.type === 'refusal' && typeof part.refusal === 'string') {
-                                refusals.push(part.refusal);
+                                refusals.push(stripCitationMarkup(part.refusal));
                             }
                         }
                     }
@@ -740,7 +846,7 @@ export class ResponsesClient implements ILLMClient {
         for (const [, fc] of sortedFcEntries) {
             if (!fc.call_id || !fc.name)
                 continue;
-            const rawArgs = fc.arguments || '{}';
+            const rawArgs = stripCitationMarkupFromToolInput(fc.arguments || '{}');
             const validated = ResponsesClient.validateOrRepairToolArguments(fc.call_id, fc.name, rawArgs);
             if (validated.malformedError && !firstMalformed) {
                 firstMalformed = { id: fc.call_id, name: fc.name, raw: rawArgs };
@@ -784,6 +890,7 @@ export class ResponsesClient implements ILLMClient {
             return item;
         });
         const reasoningDetails = ResponsesClient.extractReplayableOutputItems(sanitizedOutputItems);
+        const serverToolCalls = ResponsesClient.extractServerToolCalls(orderedOutputItems);
         const hasToolCalls = toolCalls.length > 0;
         const isContentFilterIncomplete = terminalStatus === 'incomplete' && incompleteReason === 'content_filter';
         const isRefusal = !content && !hasToolCalls && (refusalText.length > 0 || isContentFilterIncomplete);
@@ -793,6 +900,7 @@ export class ResponsesClient implements ILLMClient {
         const assembledResponse: LLMChatResponse = {
             content: content || (isRefusal ? refusalText || 'Response blocked by content filter.' : null),
             toolCalls: hasToolCalls ? toolCalls : undefined,
+            ...(serverToolCalls ? { serverToolCalls } : {}),
             reasoning: reasoning || undefined,
             ...(reasoningDetails ? { reasoningDetails } : {}),
             stopReason: hasToolCalls
@@ -842,6 +950,37 @@ export class ResponsesClient implements ILLMClient {
             malformedError: `tool_call.arguments not valid JSON for tool=${name} id=${callId} ` +
                 `(length=${rawArgs.length}): ${JSON.stringify(preview)}`,
         };
+    }
+    private static extractServerToolCalls(output: readonly ResponsesOutputItem[]): ServerToolCall[] | undefined {
+        const calls: ServerToolCall[] = [];
+        for (const item of output) {
+            if (!item || typeof item !== 'object' || (item as Record<string, unknown>).type !== 'web_search_call')
+                continue;
+            const rec = item as Record<string, unknown>;
+            const raw = rec.action && typeof rec.action === 'object' && !Array.isArray(rec.action)
+                ? (rec.action as Record<string, unknown>) : undefined;
+            const sources: ServerToolCallSource[] = Array.isArray(raw?.sources)
+                ? raw.sources.flatMap((src) => {
+                    const s = src && typeof src === 'object' && !Array.isArray(src) ? (src as Record<string, unknown>) : undefined;
+                    return typeof s?.url === 'string' && s.url.trim()
+                        ? [{ url: s.url, ...(typeof s.title === 'string' && s.title ? { title: s.title } : {}) }]
+                        : [];
+                }) : [];
+            const action: ServerToolCallAction | undefined = typeof raw?.type === 'string' && raw.type ? {
+                type: raw.type,
+                ...(typeof raw.query === 'string' ? { query: raw.query } : {}),
+                ...(typeof raw.url === 'string' ? { url: raw.url } : {}),
+                ...(typeof raw.pattern === 'string' ? { pattern: raw.pattern } : {}),
+                ...(sources.length > 0 ? { sources } : {}),
+            } : undefined;
+            calls.push({
+                id: typeof rec.id === 'string' ? rec.id : '',
+                type: 'web_search',
+                ...(typeof rec.status === 'string' && rec.status ? { status: rec.status } : {}),
+                ...(action ? { action } : {}),
+            });
+        }
+        return calls.length > 0 ? calls : undefined;
     }
     private static extractReplayableOutputItems(output: readonly ResponsesOutputItem[]): unknown[] | undefined {
         if (!Array.isArray(output) || output.length === 0)
@@ -1057,14 +1196,14 @@ export class ResponsesClient implements ILLMClient {
                     if (Array.isArray(msg.content) && msg.content.length > 0) {
                         const textChunk = msg.content
                             .filter((c) => c.type === 'output_text' && typeof c.text === 'string')
-                            .map((c) => c.text)
+                            .map((c) => stripCitationMarkup(c.text!))
                             .join('');
                         if (textChunk) {
                             content = (content ?? '') + textChunk;
                         }
                         const refusalChunk = msg.content
                             .filter((c) => c.type === 'refusal' && typeof c.refusal === 'string')
-                            .map((c) => c.refusal)
+                            .map((c) => stripCitationMarkup(c.refusal!))
                             .join('');
                         if (refusalChunk) {
                             refusalText += refusalChunk;
@@ -1074,7 +1213,7 @@ export class ResponsesClient implements ILLMClient {
                 }
                 case 'function_call': {
                     const fc = item as ResponsesFunctionCallItem;
-                    const rawArgs = fc.arguments || '{}';
+                    const rawArgs = stripCitationMarkupFromToolInput(fc.arguments || '{}');
                     const validated = ResponsesClient.validateOrRepairToolArguments(fc.call_id, fc.name, rawArgs);
                     if (validated.malformedError && !firstMalformed) {
                         firstMalformed = { id: fc.call_id, name: fc.name, raw: rawArgs };
@@ -1093,7 +1232,7 @@ export class ResponsesClient implements ILLMClient {
                     if (Array.isArray(r.summary) && r.summary.length > 0) {
                         const text = r.summary
                             .filter((s) => s?.type === 'summary_text' && typeof s.text === 'string')
-                            .map((s) => s.text)
+                            .map((s) => stripCitationMarkup(s.text))
                             .join('');
                         if (text)
                             reasoningParts.push(text);
@@ -1123,6 +1262,7 @@ export class ResponsesClient implements ILLMClient {
         });
         const reasoning = reasoningParts.length > 0 ? reasoningParts.join('') : undefined;
         const reasoningDetails = ResponsesClient.extractReplayableOutputItems(sanitizedOutputItems);
+        const serverToolCalls = ResponsesClient.extractServerToolCalls(outputItems);
         const hasToolCalls = toolCalls.length > 0;
         const isContentFilterIncomplete = response.status === 'incomplete' &&
             response.incomplete_details?.reason === 'content_filter';
@@ -1133,6 +1273,7 @@ export class ResponsesClient implements ILLMClient {
         const assembledResponse: LLMChatResponse = {
             content: content ?? (isRefusal ? refusalText || 'Response blocked by content filter.' : null),
             toolCalls: hasToolCalls ? toolCalls : undefined,
+            ...(serverToolCalls ? { serverToolCalls } : {}),
             reasoning,
             ...(reasoningDetails ? { reasoningDetails } : {}),
             stopReason: hasToolCalls
