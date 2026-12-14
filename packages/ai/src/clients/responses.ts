@@ -1,6 +1,6 @@
 import { STREAM_CLOSED, withStreamTransport } from '../abort.js';
 import { OpenAIAdapter } from '../adapters/openai.js';
-import { audioFormatFromMimeType, parseMediaUrl, type AudioFormat } from '../adapters/media.js';
+import { canonicalAudioMimeType, parseMediaUrl } from '../adapters/media.js';
 import type { ResolvedMediaPart } from '../protocol/types.js';
 import { _iterSSEMessages } from 'openai/streaming';
 import type { Dispatcher } from 'undici';
@@ -25,10 +25,6 @@ export type ResponsesInputContentPart = {
 } | {
     type: 'input_audio';
     audio_url: string;
-} | {
-    type: 'input_audio';
-    data: string;
-    format: AudioFormat;
 };
 type ResponsesVideoPart = { type: 'input_video'; video_url: string };
 export interface ResponsesMessageInput {
@@ -66,9 +62,12 @@ function mediaBlock(part: ResolvedMediaPart): ResponsesInputContentPart | Respon
     switch (part.type) {
         case 'image': return { type: 'input_image', image_url: part.url };
         case 'video': return { type: 'input_video', video_url: part.url };
-        case 'audio': return source.type === 'url'
-            ? { type: 'input_audio', audio_url: source.url }
-            : { type: 'input_audio', data: source.data, format: audioFormatFromMimeType(source.media_type) };
+        case 'audio': return {
+            type: 'input_audio',
+            audio_url: source.type === 'url'
+                ? source.url
+                : `data:${canonicalAudioMimeType(source.media_type)};base64,${source.data}`,
+        };
         case 'pdf': return source.type === 'url'
             ? { type: 'input_file', file_url: source.url }
             : { type: 'input_file', filename: 'document.pdf', file_data: part.url };

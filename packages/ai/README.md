@@ -199,7 +199,7 @@ const gemini = new GeminiClient({
 | Anthropic Messages | Images inside `tool_result.content`; PDFs are sibling `document` blocks immediately after all `tool_result` blocks in the same user message. |
 | Gemini GenerateContent | Not supported on tool results. |
 
-Unsupported modalities throw an explicit error. For base64 audio, Chat Completions and Responses serialize MP3, WAV, OGG, M4A, WebM, FLAC, and AAC. Native media availability depends on the configured model and endpoint.
+Unsupported modalities throw an explicit error. For base64 audio, Chat Completions and Responses accept MP3, WAV, OGG, M4A, WebM, FLAC, and AAC; Responses sends `input_audio` with a canonical-MIME `audio_url` data URI (or HTTPS URL). Native media availability depends on the configured model and endpoint.
 
 For Chat Completions audio URLs, `audioUrlFormat: "infer"` (the default) uses the case-insensitive file extension in the URL path. Query strings and fragments are ignored for inference, and missing or unsupported extensions throw. Set `audioUrlFormat: "omit"` on `OpenAIClient` (or `createClient` with `protocol: "openai-completions"`) if your endpoint expects an audio URL without `input_audio.format`. This option does not affect base64 audio.
 

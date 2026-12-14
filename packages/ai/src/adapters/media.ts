@@ -12,6 +12,16 @@ export function parseMediaUrl(url: string): { type: 'url'; url: string } | { typ
 const audioFormats = ['mp3', 'wav', 'ogg', 'm4a', 'webm', 'flac', 'aac'] as const;
 export type AudioFormat = typeof audioFormats[number];
 
+const canonicalAudioMimeTypes: Record<AudioFormat, string> = {
+    mp3: 'audio/mpeg',
+    wav: 'audio/wav',
+    ogg: 'audio/ogg',
+    m4a: 'audio/mp4',
+    webm: 'audio/webm',
+    flac: 'audio/flac',
+    aac: 'audio/aac',
+};
+
 export function audioFormatFromMimeType(mimeType: string): AudioFormat {
     switch (mimeType.split(';', 1)[0].trim().toLowerCase()) {
         case 'audio/mpeg':
@@ -32,6 +42,10 @@ export function audioFormatFromMimeType(mimeType: string): AudioFormat {
         case 'audio/aac': return 'aac';
     }
     throw new Error(`Unsupported audio MIME type (supported formats: ${audioFormats.join(', ')})`);
+}
+
+export function canonicalAudioMimeType(mimeType: string): string {
+    return canonicalAudioMimeTypes[audioFormatFromMimeType(mimeType)];
 }
 
 export function audioFormatFromUrl(url: string): AudioFormat {

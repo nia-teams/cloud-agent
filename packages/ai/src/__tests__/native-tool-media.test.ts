@@ -142,7 +142,7 @@ describe('native tool-result wire serialization', () => {
             { type: 'function_call_output', call_id: 'b', output: [
                 { type: 'input_text', text: 'Result b' },
                 { type: 'input_image', image_url: uris.image[1] },
-                { type: 'input_audio', data: 'aGVsbG8=', format: 'wav' },
+                { type: 'input_audio', audio_url: uris.audio[1] },
                 { type: 'input_file', filename: 'document.pdf', file_data: uris.pdf[1] },
             ] },
             { type: 'message', role: 'user', content: [{ type: 'input_video', video_url: uris.video[0] }] },
@@ -151,23 +151,25 @@ describe('native tool-result wire serialization', () => {
         ]);
     });
     it.each([
-        ['audio/ogg', 'ogg'],
-        ['audio/mp4', 'm4a'],
-        ['audio/x-m4a', 'm4a'],
-        ['audio/m4a', 'm4a'],
-        ['audio/webm', 'webm'],
-        ['audio/mpeg', 'mp3'],
-        ['audio/wav', 'wav'],
-        ['audio/x-wav', 'wav'],
-        ['audio/flac', 'flac'],
-        ['audio/aac', 'aac'],
-    ])('maps Responses %s base64 audio to %s in tool outputs and user input', async (mimeType, format) => {
+        ['audio/ogg', 'audio/ogg'],
+        ['audio/mp4', 'audio/mp4'],
+        ['audio/x-m4a', 'audio/mp4'],
+        ['audio/m4a', 'audio/mp4'],
+        ['audio/webm', 'audio/webm'],
+        ['audio/webm;codecs=opus', 'audio/webm'],
+        ['audio/mpeg', 'audio/mpeg'],
+        ['audio/mp3', 'audio/mpeg'],
+        ['audio/wav', 'audio/wav'],
+        ['audio/x-wav', 'audio/wav'],
+        ['audio/flac', 'audio/flac'],
+        ['audio/aac', 'audio/aac'],
+    ])('serializes Responses %s base64 audio as audio_url with %s in tool outputs and user input', async (mimeType, canonicalMime) => {
         const { bodies } = capture({ id: 'response', status: 'completed', output: [] });
         const audio: ResolvedMediaPart = { type: 'audio', url: `data:${mimeType};base64,aGVsbG8=` };
         const messages = batch([audio], []);
         messages[3] = { type: 'event', eventType: 'user', content: 'Listen', timestamp, resolvedMedia: [audio] };
         await new ResponsesClient(options).chat({ messages });
-        const expectedAudio = { type: 'input_audio', data: 'aGVsbG8=', format };
+        const expectedAudio = { type: 'input_audio', audio_url: `data:${canonicalMime};base64,aGVsbG8=` };
         expect(bodies[0].input.slice(2)).toEqual([
             { type: 'function_call_output', call_id: 'a', output: [{ type: 'input_text', text: 'Result a' }, expectedAudio] },
             { type: 'function_call_output', call_id: 'b', output: 'Result b' },
@@ -300,7 +302,7 @@ describe('interleaved tool-result wire serialization', () => {
                 { type: 'input_text', text: resultText },
                 ...uris.image.map(url => ({ type: 'input_image', image_url: url })),
                 { type: 'input_audio', audio_url: uris.audio[0] },
-                { type: 'input_audio', data: 'aGVsbG8=', format: 'wav' },
+                { type: 'input_audio', audio_url: uris.audio[1] },
                 ...uris.video.map(url => ({ type: 'input_video', video_url: url })),
                 { type: 'input_file', file_url: uris.pdf[0] },
                 { type: 'input_file', filename: 'document.pdf', file_data: uris.pdf[1] },
