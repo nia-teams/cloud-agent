@@ -874,6 +874,54 @@ describe('ResponsesClient (/v1/responses)', () => {
                 expect(deltas).toEqual([{ type: 'text', content: 'TypeScript 5.8 is available.' }]);
             }
         });
+
+        it('preserves web_search_call in reasoningDetails (even without reasoning) and replays it in order', async () => {
+            const wsItem = {
+                id: 'ws_replay_1',
+                type: 'web_search_call',
+                status: 'completed',
+                action: { type: 'search', query: 'nodejs lts' },
+            };
+            const fcItem = {
+                id: 'fc_replay_1',
+                type: 'function_call',
+                call_id: 'call_ws_1',
+                name: 'write_note',
+                arguments: '{"text":"v22.24.0"}',
+                status: 'completed',
+            };
+            const requests: Array<Record<string, unknown>> = [];
+            vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+                requests.push(JSON.parse(String(init?.body)));
+                if (requests.length === 1) {
+                    return Response.json({ id: 'resp_ws_1', status: 'completed', output: [wsItem, fcItem] });
+                }
+                return Response.json({
+                    id: 'resp_ws_2',
+                    status: 'completed',
+                    output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done' }] }],
+                });
+            }));
+
+            const client = new ResponsesClient({ apiKey: 'test', model: 'gpt-5.4', webSearch: true });
+            const first = await client.chat({ messages: canonicalFixture([{ role: 'user', content: 'check lts' }]) });
+            expect(first.reasoningDetails).toEqual([wsItem, fcItem]);
+
+            await client.chat({
+                messages: canonicalFixture([
+                    { role: 'user', content: 'check lts' },
+                    { role: 'assistant', content: null, tool_calls: [{ id: 'call_ws_1', type: 'function', function: { name: 'write_note', arguments: '{"text":"v22.24.0"}' } }], reasoning_details: first.reasoningDetails },
+                    { role: 'tool', tool_call_id: 'call_ws_1', content: 'ok' },
+                ]),
+            });
+
+            expect(requests[1]?.input).toEqual([
+                { type: 'message', role: 'user', content: 'check lts' },
+                wsItem,
+                fcItem,
+                { type: 'function_call_output', call_id: 'call_ws_1', output: 'ok' },
+            ]);
+        });
     });
 
     describe('citation markup sanitization across all output paths', () => {

@@ -213,7 +213,8 @@ function isResponsesReplayItem(item: unknown): item is Record<string, unknown> {
     return (t === 'reasoning' ||
         t === 'message' ||
         t === 'function_call' ||
-        t === 'custom_tool_call');
+        t === 'custom_tool_call' ||
+        t === 'web_search_call');
 }
 function invalidContentPart(messageIndex: number, partIndex: number, reason: string): Error {
     return new Error(`[@nia-teams/ai] ResponsesClient cannot normalize messages[${messageIndex}].content[${partIndex}]: ${reason}`);
@@ -985,12 +986,13 @@ export class ResponsesClient implements ILLMClient {
     private static extractReplayableOutputItems(output: readonly ResponsesOutputItem[]): unknown[] | undefined {
         if (!Array.isArray(output) || output.length === 0)
             return undefined;
-        const hasReasoningItem = output.some((item) => item &&
-            typeof item === 'object' &&
-            (item as {
-                type?: unknown;
-            }).type === 'reasoning');
-        if (!hasReasoningItem)
+        const needsRawReplay = output.some((item) => {
+            const t = item && typeof item === 'object'
+                ? (item as { type?: unknown }).type
+                : undefined;
+            return t === 'reasoning' || t === 'web_search_call';
+        });
+        if (!needsRawReplay)
             return undefined;
         return output.filter(isResponsesReplayItem);
     }
