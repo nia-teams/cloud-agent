@@ -209,6 +209,103 @@ describe('OpenAIClient SDK streaming adaptation', () => {
             reasoningTokens: 5, usdCost: 0.125,
         });
     });
+    it('parses prompt_tokens_details.cache_write_tokens in streaming and non-streaming responses', async () => {
+        const earlierUsagePayload = {
+            prompt_tokens: 1000,
+            completion_tokens: 10,
+            total_tokens: 1010,
+            prompt_tokens_details: { cached_tokens: 400, cache_write_tokens: 100 },
+        };
+        const usagePayload = {
+            prompt_tokens: 1000,
+            completion_tokens: 80,
+            total_tokens: 1080,
+            prompt_tokens_details: { cached_tokens: 400, cache_write_tokens: 300 },
+            completion_tokens_details: { reasoning_tokens: 25 },
+        };
+        mockSse(wire([
+            { choices: [], usage: earlierUsagePayload },
+            chunk({ content: 'ok' }),
+            chunk({}, 'stop'),
+            { choices: [], usage: usagePayload },
+        ]));
+        const streamed = await makeClient().chat(request());
+        expect(streamed.usage).toEqual({
+            promptTokens: 1000,
+            completionTokens: 80,
+            cachedTokens: 400,
+            cacheCreationTokens: 300,
+            reasoningTokens: 25,
+            usdCost: undefined,
+        });
+
+        globalThis.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+            id: 'cmpl-nonstream-cw',
+            object: 'chat.completion',
+            created: 1,
+            model: 'gpt-5.6',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+            usage: usagePayload,
+        }), { headers: { 'content-type': 'application/json' } }));
+        const nonStreamed = await makeClient().chat({
+            messages: canonicalFixture([{ role: 'user', content: 'hi' }]),
+        });
+        expect(nonStreamed.usage).toEqual({
+            promptTokens: 1000,
+            completionTokens: 80,
+            cachedTokens: 400,
+            cacheCreationTokens: 300,
+            reasoningTokens: 25,
+            usdCost: undefined,
+        });
+
+        const zeroUsage = {
+            prompt_tokens: 500,
+            completion_tokens: 20,
+            prompt_tokens_details: { cached_tokens: 100, cache_write_tokens: 0 },
+        };
+        mockSse(wire([chunk({ content: 'ok' }), chunk({}, 'stop'), { choices: [], usage: zeroUsage }]));
+        expect((await makeClient().chat(request())).usage?.cacheCreationTokens).toBe(0);
+
+        globalThis.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+            id: 'cmpl-nonstream-cw-zero',
+            object: 'chat.completion',
+            created: 1,
+            model: 'gpt-5.6',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+            usage: zeroUsage,
+        }), { headers: { 'content-type': 'application/json' } }));
+        const zeroWrite = await makeClient().chat({
+            messages: canonicalFixture([{ role: 'user', content: 'hi' }]),
+        });
+        expect(zeroWrite.usage?.cacheCreationTokens).toBe(0);
+
+        for (const invalid of [null, -5] as const) {
+            const invalidUsage = {
+                prompt_tokens: 500,
+                completion_tokens: 20,
+                prompt_tokens_details: { cached_tokens: 100, cache_write_tokens: invalid },
+            };
+            mockSse(wire([chunk({ content: 'ok' }), chunk({}, 'stop'), { choices: [], usage: invalidUsage }]));
+            const streamInvalid = await makeClient().chat(request());
+            expect(streamInvalid.usage?.cacheCreationTokens).toBeUndefined();
+            expect('cacheCreationTokens' in (streamInvalid.usage ?? {})).toBe(false);
+
+            globalThis.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+                id: 'cmpl-nonstream-cw-invalid',
+                object: 'chat.completion',
+                created: 1,
+                model: 'gpt-5.6',
+                choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+                usage: invalidUsage,
+            }), { headers: { 'content-type': 'application/json' } }));
+            const nonStreamInvalid = await makeClient().chat({
+                messages: canonicalFixture([{ role: 'user', content: 'hi' }]),
+            });
+            expect(nonStreamInvalid.usage?.cacheCreationTokens).toBeUndefined();
+            expect('cacheCreationTokens' in (nonStreamInvalid.usage ?? {})).toBe(false);
+        }
+    });
 });
 describe('OpenAIClient SDK stream failure contract', () => {
     it('rejects malformed outer JSON without exposing any raw event in logs or serialized Error', async () => {

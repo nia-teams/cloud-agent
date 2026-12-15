@@ -870,6 +870,10 @@ export class OpenAIClient implements ILLMClient {
         const rawUsage = parsed.usage as Record<string, unknown> | undefined;
         const promptDetails = rawUsage?.prompt_tokens_details as Record<string, unknown> | undefined;
         const completionDetails = rawUsage?.completion_tokens_details as Record<string, unknown> | undefined;
+        const rawCacheWriteTokens = promptDetails?.cache_write_tokens;
+        const cacheCreationTokens = typeof rawCacheWriteTokens === 'number' && Number.isFinite(rawCacheWriteTokens) && rawCacheWriteTokens >= 0
+            ? rawCacheWriteTokens
+            : undefined;
         const usdCost = typeof rawUsage?.cost === 'number' ? (rawUsage.cost as number) : undefined;
         const assembledResponse: LLMChatResponse = {
             content: message.content,
@@ -882,6 +886,7 @@ export class OpenAIClient implements ILLMClient {
                     promptTokens: (rawUsage.prompt_tokens as number) ?? 0,
                     completionTokens: (rawUsage.completion_tokens as number) ?? 0,
                     cachedTokens: promptDetails?.cached_tokens as number | undefined,
+                    ...(cacheCreationTokens !== undefined ? { cacheCreationTokens } : {}),
                     reasoningTokens: completionDetails?.reasoning_tokens as number | undefined,
                     usdCost,
                 }

@@ -1076,4 +1076,93 @@ describe('ResponsesClient (/v1/responses)', () => {
             expect(JSON.parse(sfReplayFc?.arguments)).toEqual({ text: 'hello', items: ['a'] });
         });
     });
+
+    describe('cache_write_tokens usage parsing', () => {
+        it('parses input_tokens_details.cache_write_tokens in non-streaming and streaming responses', async () => {
+            const client = new ResponsesClient({ apiKey: 'test', model: 'gpt-5.6' });
+            const baseResponse = {
+                id: 'resp_cw_1',
+                status: 'completed',
+                output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
+                usage: {
+                    input_tokens: 1000,
+                    output_tokens: 120,
+                    input_tokens_details: { cached_tokens: 400, cache_write_tokens: 300 },
+                    output_tokens_details: { reasoning_tokens: 50 },
+                },
+            };
+
+            vi.stubGlobal('fetch', vi.fn(async () => Response.json(baseResponse)));
+            const nonStream = await client.chat({ messages: canonicalFixture([{ role: 'user', content: 'hi' }]) });
+            expect(nonStream.usage).toEqual({
+                promptTokens: 1000,
+                completionTokens: 120,
+                cachedTokens: 400,
+                cacheCreationTokens: 300,
+                reasoningTokens: 50,
+            });
+
+            vi.stubGlobal('fetch', vi.fn(async () => sseResponse([
+                { data: { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'ok' } },
+                { data: { type: 'response.completed', response: baseResponse } },
+            ])));
+            const stream = await client.chat({
+                messages: canonicalFixture([{ role: 'user', content: 'hi' }]),
+                onStreamDelta: () => { },
+            });
+            expect(stream.usage).toEqual({
+                promptTokens: 1000,
+                completionTokens: 120,
+                cachedTokens: 400,
+                cacheCreationTokens: 300,
+                reasoningTokens: 50,
+            });
+
+            const zeroWriteResponse = {
+                ...baseResponse,
+                usage: {
+                    input_tokens: 500,
+                    output_tokens: 20,
+                    input_tokens_details: { cached_tokens: 200, cache_write_tokens: 0 },
+                },
+            };
+            vi.stubGlobal('fetch', vi.fn(async () => Response.json(zeroWriteResponse)));
+            const zeroWrite = await client.chat({ messages: canonicalFixture([{ role: 'user', content: 'hi' }]) });
+            expect(zeroWrite.usage?.cacheCreationTokens).toBe(0);
+
+            vi.stubGlobal('fetch', vi.fn(async () => sseResponse([
+                { data: { type: 'response.completed', response: zeroWriteResponse } },
+            ])));
+            const streamZeroWrite = await client.chat({
+                messages: canonicalFixture([{ role: 'user', content: 'hi' }]),
+                onStreamDelta: () => { },
+            });
+            expect(streamZeroWrite.usage?.cacheCreationTokens).toBe(0);
+
+            for (const invalid of [null, -5] as const) {
+                const invalidResponse = {
+                    ...baseResponse,
+                    usage: {
+                        input_tokens: 500,
+                        output_tokens: 20,
+                        input_tokens_details: { cached_tokens: 200, cache_write_tokens: invalid },
+                    },
+                };
+                vi.stubGlobal('fetch', vi.fn(async () => Response.json(invalidResponse)));
+                const nonStreamInvalid = await client.chat({ messages: canonicalFixture([{ role: 'user', content: 'hi' }]) });
+                expect(nonStreamInvalid.usage?.cacheCreationTokens).toBeUndefined();
+                expect('cacheCreationTokens' in (nonStreamInvalid.usage ?? {})).toBe(false);
+
+                vi.stubGlobal('fetch', vi.fn(async () => sseResponse([
+                    { data: { type: 'response.completed', response: invalidResponse } },
+                ])));
+                const streamInvalid = await client.chat({
+                    messages: canonicalFixture([{ role: 'user', content: 'hi' }]),
+                    onStreamDelta: () => { },
+                });
+                expect(streamInvalid.usage?.cacheCreationTokens).toBeUndefined();
+                expect('cacheCreationTokens' in (streamInvalid.usage ?? {})).toBe(false);
+            }
+        });
+    });
 });

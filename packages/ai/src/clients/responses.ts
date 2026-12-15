@@ -110,9 +110,24 @@ interface ResponsesUsage {
     output_tokens: number;
     input_tokens_details?: {
         cached_tokens?: number;
+        cache_write_tokens?: number;
     };
     output_tokens_details?: {
         reasoning_tokens?: number;
+    };
+}
+function parseResponsesUsage(usage: ResponsesUsage | undefined): LLMChatResponse['usage'] {
+    if (!usage)
+        return undefined;
+    const cacheWriteTokens = usage.input_tokens_details?.cache_write_tokens;
+    return {
+        promptTokens: usage.input_tokens || 0,
+        completionTokens: usage.output_tokens || 0,
+        cachedTokens: usage.input_tokens_details?.cached_tokens,
+        ...(typeof cacheWriteTokens === 'number' && Number.isFinite(cacheWriteTokens) && cacheWriteTokens >= 0
+            ? { cacheCreationTokens: cacheWriteTokens }
+            : {}),
+        reasoningTokens: usage.output_tokens_details?.reasoning_tokens,
     };
 }
 interface ResponsesResponse {
@@ -911,14 +926,7 @@ export class ResponsesClient implements ILLMClient {
                     : isMaxTokens
                         ? 'max_tokens'
                         : 'end_turn',
-            usage: usage
-                ? {
-                    promptTokens: usage.input_tokens || 0,
-                    completionTokens: usage.output_tokens || 0,
-                    cachedTokens: usage.input_tokens_details?.cached_tokens,
-                    reasoningTokens: usage.output_tokens_details?.reasoning_tokens,
-                }
-                : undefined,
+            usage: parseResponsesUsage(usage),
             upstreamRequestId: upstreamMeta.upstreamRequestId,
             upstreamCompletionId: upstreamMeta.upstreamCompletionId,
         };
@@ -1285,14 +1293,7 @@ export class ResponsesClient implements ILLMClient {
                     : isMaxTokens
                         ? 'max_tokens'
                         : 'end_turn',
-            usage: response.usage
-                ? {
-                    promptTokens: response.usage.input_tokens || 0,
-                    completionTokens: response.usage.output_tokens || 0,
-                    cachedTokens: response.usage.input_tokens_details?.cached_tokens,
-                    reasoningTokens: response.usage.output_tokens_details?.reasoning_tokens,
-                }
-                : undefined,
+            usage: parseResponsesUsage(response.usage),
             upstreamRequestId: upstreamMeta.upstreamRequestId,
             upstreamCompletionId: upstreamMeta.upstreamCompletionId,
         };
