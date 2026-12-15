@@ -1,20 +1,26 @@
 import { assertCanonicalMessages } from './types.js';
 import type { ProviderAdapter } from './types.js';
-import type { OutboundAgentMessage, } from '@nia-teams/ai/protocol';
+import type { OutboundAgentMessage, ResolvedMediaPart } from '@nia-teams/ai/protocol';
 import { mergeSystemInjectionsIntoFollowingMessage } from './system-injection.js';
 import { renderAiPostContexts } from '@nia-teams/ai/protocol';
-import { unsupportedMedia } from './media.js';
+import { parseMediaUrl } from './media.js';
 interface GeminiPart {
     inlineData?: {
         mimeType: string;
         data: string;
     };
+    fileData?: {
+        fileUri: string;
+        mimeType?: string;
+    };
     text?: string;
     functionCall?: {
+        id?: string;
         name: string;
         args: Record<string, unknown>;
     };
     functionResponse?: {
+        id?: string;
         name: string;
         response: Record<string, unknown>;
     };
@@ -24,22 +30,93 @@ interface GeminiContent {
     role: 'user' | 'model';
     parts: GeminiPart[];
 }
+const LOCAL_TOOL_CALL_ID_PREFIX = 'gemini-local:';
+const MIME_TYPE_BY_EXTENSION: Readonly<Record<string, string>> = Object.freeze({
+    pdf: 'application/pdf',
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    mp3: 'audio/mpeg',
+    wav: 'audio/wav',
+    ogg: 'audio/ogg',
+    m4a: 'audio/mp4',
+    webm: 'audio/webm',
+    flac: 'audio/flac',
+    aac: 'audio/aac',
+    mp4: 'video/mp4',
+    mov: 'video/quicktime',
+});
+function isWireToolCallId(id: string | undefined): id is string {
+    return Boolean(id && !id.startsWith(LOCAL_TOOL_CALL_ID_PREFIX));
+}
+function inferFileDataMimeType(part: ResolvedMediaPart, url: string): string | undefined {
+    if (part.mimeType)
+        return part.mimeType;
+    const ext = /\.([^./]+)$/.exec(new URL(url).pathname)?.[1].toLowerCase();
+    if (ext && ext in MIME_TYPE_BY_EXTENSION) {
+        return MIME_TYPE_BY_EXTENSION[ext];
+    }
+    if (part.type === 'pdf') {
+        return 'application/pdf';
+    }
+    return undefined;
+}
+function mediaPart(part: ResolvedMediaPart): GeminiPart {
+    const source = parseMediaUrl(part.url);
+    if (source.type === 'base64') {
+        return {
+            inlineData: {
+                mimeType: source.media_type,
+                data: source.data,
+            },
+        };
+    }
+    // Note: direct Google AI Studio requests require a Gemini Files API URI in fileData.fileUri.
+    const mimeType = inferFileDataMimeType(part, source.url);
+    return {
+        fileData: {
+            fileUri: source.url,
+            ...(mimeType ? { mimeType } : {}),
+        },
+    };
+}
 export class GeminiAdapter implements ProviderAdapter {
     fromStorage(messages: OutboundAgentMessage[], _systemPrompt: string, _currentModel?: string): unknown[] {
         assertCanonicalMessages(messages);
         const result: GeminiContent[] = [];
         const flattened = mergeSystemInjectionsIntoFollowingMessage(messages);
+        const pendingToolMedia: GeminiPart[] = [];
+        const pendingToolGuidance: GeminiPart[] = [];
+        const flushToolAttachments = () => {
+            if (!pendingToolMedia.length && !pendingToolGuidance.length)
+                return;
+            this.pushMerged(result, {
+                role: 'user',
+                parts: [...pendingToolMedia, ...pendingToolGuidance],
+            });
+            pendingToolMedia.length = 0;
+            pendingToolGuidance.length = 0;
+        };
         for (const msg of flattened) {
-            const firstMedia = (msg.type === 'tool' || msg.type === 'event') ? msg.resolvedMedia?.[0] : undefined;
-            if (firstMedia)
-                throw unsupportedMedia('Gemini', firstMedia.type);
+            if (msg.type !== 'tool') {
+                flushToolAttachments();
+            }
             if (msg.type === 'event') {
+                const text = [msg.content, renderAiPostContexts(msg.context)].filter(Boolean).join('\n\n');
+                const parts: GeminiPart[] = [
+                    ...(msg.attachments ?? []).map((a) => ({ inlineData: { mimeType: a.mediaType, data: a.data } })),
+                ];
+                if (text || !msg.resolvedMedia?.length) {
+                    parts.push({ text });
+                }
+                for (const part of msg.resolvedMedia ?? []) {
+                    parts.push(mediaPart(part));
+                }
                 this.pushMerged(result, {
                     role: 'user',
-                    parts: [
-                        ...(msg.attachments ?? []).map((a) => ({ inlineData: { mimeType: a.mediaType, data: a.data } })),
-                        { text: [msg.content, renderAiPostContexts(msg.context)].filter(Boolean).join('\n\n') },
-                    ],
+                    parts,
                 });
             }
             else if (msg.type === 'assistant') {
@@ -56,22 +133,32 @@ export class GeminiAdapter implements ProviderAdapter {
                         const tc = msg.toolCalls[i];
                         let args: Record<string, unknown>;
                         try {
-                            args = JSON.parse(tc.arguments);
+                            const parsed = JSON.parse(tc.arguments);
+                            args = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                                ? parsed as Record<string, unknown>
+                                : {};
                         }
                         catch {
                             args = {};
                         }
                         const fcPart: GeminiPart = {
-                            functionCall: { name: tc.name, args },
+                            functionCall: {
+                                ...(isWireToolCallId(tc.id) ? { id: tc.id } : {}),
+                                name: tc.name,
+                                args,
+                            },
                         };
-                        if (msg.reasoningSignature && i === msg.toolCalls.length - 1) {
+                        if (msg.reasoningSignature && i === 0) {
                             fcPart.thoughtSignature = msg.reasoningSignature;
                         }
                         parts.push(fcPart);
                     }
                 }
                 if (parts.length === 0) {
-                    parts.push({ text: '' });
+                    parts.push({
+                        text: '',
+                        ...(msg.reasoningSignature ? { thoughtSignature: msg.reasoningSignature } : {}),
+                    });
                 }
                 this.pushMerged(result, { role: 'model', parts });
             }
@@ -83,7 +170,10 @@ export class GeminiAdapter implements ProviderAdapter {
                 }
                 else {
                     try {
-                        responseObj = JSON.parse(msg.content);
+                        const parsed = JSON.parse(msg.content);
+                        responseObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                            ? parsed as Record<string, unknown>
+                            : { content: msg.content };
                     }
                     catch {
                         responseObj = { content: msg.content };
@@ -94,13 +184,23 @@ export class GeminiAdapter implements ProviderAdapter {
                     role: 'user',
                     parts: [
                         {
-                            functionResponse: { name: funcName, response: responseObj },
+                            functionResponse: {
+                                ...(isWireToolCallId(msg.toolCallId) ? { id: msg.toolCallId } : {}),
+                                name: funcName,
+                                response: responseObj,
+                            },
                         },
-                        ...(guidanceText ? [{ text: guidanceText }] : []),
                     ],
                 });
+                for (const part of msg.resolvedMedia ?? []) {
+                    pendingToolMedia.push(mediaPart(part));
+                }
+                if (guidanceText) {
+                    pendingToolGuidance.push({ text: guidanceText });
+                }
             }
         }
+        flushToolAttachments();
         return result;
     }
     private pushMerged(result: GeminiContent[], entry: GeminiContent): void {

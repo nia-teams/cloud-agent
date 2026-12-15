@@ -46,7 +46,7 @@ describe('Gemini authentication and older-model tool calls', () => {
         expect(result.stopReason).toBe('tool_use');
         expect(result.toolCalls).toHaveLength(3);
         const ids = result.toolCalls!.map(call => call.id);
-        expect(ids[0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+        expect(ids[0]).toMatch(/^gemini-local:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
         expect(ids[1]).not.toBe(ids[0]);
         expect(ids[2]).toBe('provider-call-id');
     });

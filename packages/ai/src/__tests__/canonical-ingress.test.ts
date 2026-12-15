@@ -77,7 +77,7 @@ it('Gemini ingress replays canonical media, signed function calls, results and r
     await new GeminiClient({ apiKey: 'test', baseURL: 'https://fake.invalid', model: 'gemini-test' }).chat({ messages });
     expect(messages).toEqual(before);
     expect(bodies[0].contents[0]).toEqual({ role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data: 'aW1n' } }, { text: 'look' }] });
-    expect(bodies[0].contents[1]).toEqual({ role: 'model', parts: [{ text: 'checking' }, { functionCall: { name: 'lookup', args: { key: 'x' } }, thoughtSignature: signature }] });
-    expect(bodies[0].contents[2].parts).toContainEqual({ functionResponse: { name: 'lookup', response: { found: true } } });
+    expect(bodies[0].contents[1]).toEqual({ role: 'model', parts: [{ text: 'checking' }, { functionCall: { id: 'call_1', name: 'lookup', args: { key: 'x' } }, thoughtSignature: signature }] });
+    expect(bodies[0].contents[2].parts).toContainEqual({ functionResponse: { id: 'call_1', name: 'lookup', response: { found: true } } });
     expect(bodies[0].contents[2].parts).toContainEqual({ text: '<system-reminder>\nKeep going\n</system-reminder>\n\nfinish' });
 });

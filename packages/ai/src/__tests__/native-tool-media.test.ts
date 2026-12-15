@@ -238,11 +238,26 @@ describe('native tool-result wire serialization', () => {
             .rejects.toThrow(`Anthropic does not support ${part.type} media in tool results`);
         expect(fetch).not.toHaveBeenCalled();
     });
-    it('rejects native Gemini tool media explicitly', async () => {
-        const { fetch } = capture({});
-        await expect(new GeminiClient(options).chat({ messages: batch([{ type: 'image', url: uris.image[0] }], []) }))
-            .rejects.toThrow('Gemini does not support image media in tool results');
-        expect(fetch).not.toHaveBeenCalled();
+    it('serializes native Gemini tool media as inlineData/fileData after parallel function responses', async () => {
+        const { bodies } = capture({ candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] });
+        const messages = batch(
+            [{ type: 'image', url: uris.image[0], mimeType: 'image/png' }, { type: 'audio', url: uris.audio[1] }],
+            [{ type: 'pdf', url: uris.pdf[1] }, { type: 'video', url: uris.video[0] }],
+        );
+        await new GeminiClient(options).chat({ messages });
+        const contents = (bodies[0] as unknown as { contents: Array<{ role: string; parts: unknown[] }> }).contents;
+        expect(contents[1]).toEqual({
+            role: 'user',
+            parts: [
+                { functionResponse: { id: 'a', name: 'read', response: { content: 'Result a' } } },
+                { functionResponse: { id: 'b', name: 'read', response: { content: 'Result b' } } },
+                { fileData: { fileUri: uris.image[0], mimeType: 'image/png' } },
+                { inlineData: { mimeType: 'audio/wav', data: 'aGVsbG8=' } },
+                { inlineData: { mimeType: 'application/pdf', data: 'aGVsbG8=' } },
+                { fileData: { fileUri: uris.video[0], mimeType: 'video/mp4' } },
+                { text: 'Next' },
+            ],
+        });
     });
     it.each([
         'data:application/pdf,invalid',
@@ -325,11 +340,36 @@ describe('interleaved tool-result wire serialization', () => {
         ] });
     });
 
+    it('adds Gemini inlineData and fileData parts after interleaved event text alongside legacy attachments', async () => {
+        const { bodies } = capture({ candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] });
+        await new GeminiClient(options).chat({
+            messages: interleaved(parts('image', 'audio', 'pdf'), {
+                attachments: [{ type: 'image', mediaType: 'image/gif', data: 'YQ==' }],
+            }),
+        });
+        const contents = (bodies[0] as unknown as { contents: Array<{ role: string; parts: unknown[] }> }).contents;
+        expect(contents[1]).toEqual({
+            role: 'user',
+            parts: [
+                { functionResponse: { id: 'a', name: 'read', response: { content: 'Result a' } } },
+                { functionResponse: { id: 'b', name: 'read', response: { content: 'Result b' } } },
+                { text: 'Next' },
+                { inlineData: { mimeType: 'image/gif', data: 'YQ==' } },
+                { text: resultText },
+                { fileData: { fileUri: uris.image[0], mimeType: 'image/png' } },
+                { inlineData: { mimeType: 'image/png', data: 'aGVsbG8=' } },
+                { fileData: { fileUri: uris.audio[0], mimeType: 'audio/mpeg' } },
+                { inlineData: { mimeType: 'audio/wav', data: 'aGVsbG8=' } },
+                { fileData: { fileUri: uris.pdf[0], mimeType: 'application/pdf' } },
+                { inlineData: { mimeType: 'application/pdf', data: 'aGVsbG8=' } },
+            ],
+        });
+    });
+
     it.each([
         { Client: OpenAIClient, protocol: 'OpenAI Chat Completions', type: 'pdf' },
         { Client: AnthropicClient, protocol: 'Anthropic', type: 'audio' },
         { Client: AnthropicClient, protocol: 'Anthropic', type: 'video' },
-        { Client: GeminiClient, protocol: 'Gemini', type: 'image' },
     ] as const)('$protocol rejects unsupported event $type media before sending', async ({ Client, protocol, type }) => {
         const { fetch } = capture({});
         await expect(new Client(options).chat({ messages: interleaved(parts(type)) }))
