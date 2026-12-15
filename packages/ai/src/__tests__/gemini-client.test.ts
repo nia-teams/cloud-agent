@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Dispatcher } from 'undici';
 import { createClient } from '../create-client.js';
 import { withFallback } from '../fallback.js';
-import { GeminiClient } from '../clients/gemini.js';
+import { GeminiClient, sanitizeGeminiSchema } from '../clients/gemini.js';
 import { GeminiAdapter } from '../adapters/gemini.js';
 import type { OutboundAgentMessage, ReasoningEffort, StreamDelta } from '../protocol/index.js';
 
@@ -656,5 +656,346 @@ describe('GeminiClient HTTP error status and fallback integration', () => {
             .rejects.toThrow('socket closed');
         expect(postChunkCalls).toBe(1);
         expect(postDeltas).toEqual([{ type: 'text', content: 'partial' }]);
+    });
+});
+
+describe('sanitizeGeminiSchema and GeminiClient tool parameter sanitization', () => {
+    it('preserves all 21 official Gemini v1beta Schema allowlist fields', () => {
+        const schema = {
+            type: 'object',
+            format: 'custom-format',
+            title: 'RootSchema',
+            description: 'Full allowlist test',
+            nullable: false,
+            pattern: '^[a-z]+$',
+            minimum: 1,
+            maximum: 100,
+            minLength: 2,
+            maxLength: 50,
+            minItems: 1,
+            maxItems: 10,
+            minProperties: 1,
+            maxProperties: 5,
+            required: ['fieldA'],
+            propertyOrdering: ['fieldA', 'fieldB'],
+            properties: {
+                fieldA: { type: 'string', enum: ['a', 'b'] },
+                fieldB: { type: 'integer' },
+            },
+            items: { type: 'string' },
+            anyOf: [{ type: 'string' }, { type: 'integer' }],
+            example: { fieldA: 'hello', default: 'kept-inside-example', additionalProperties: true },
+        };
+
+        expect(sanitizeGeminiSchema(schema)).toEqual(schema);
+    });
+
+    it('never filters user parameter names inside properties even when they match stripped keywords', () => {
+        const schema = {
+            type: 'object',
+            additionalProperties: false,
+            default: { default: 'root-default-stripped' },
+            properties: {
+                default: { type: 'string', default: 'inner-default-stripped', description: 'Default value param' },
+                additionalProperties: { type: 'boolean', additionalProperties: false },
+                exclusiveMinimum: { type: 'integer', exclusiveMinimum: 0 },
+                $schema: { type: 'string', $schema: 'https://json-schema.org/draft/2020-12/schema' },
+                $defs: { type: 'object', $defs: { foo: { type: 'string' } } },
+            },
+            required: ['default', 'additionalProperties', 'exclusiveMinimum'],
+        };
+
+        expect(sanitizeGeminiSchema(schema)).toEqual({
+            type: 'object',
+            properties: {
+                default: { type: 'string', description: 'Default value param' },
+                additionalProperties: { type: 'boolean' },
+                exclusiveMinimum: { type: 'integer', minimum: 1 },
+                $schema: { type: 'string' },
+                $defs: { type: 'object' },
+            },
+            required: ['default', 'additionalProperties', 'exclusiveMinimum'],
+        });
+    });
+
+    it('normalizes exclusiveMinimum/exclusiveMaximum losslessly for integer and strips for number', () => {
+        expect(sanitizeGeminiSchema({
+            type: 'integer',
+            exclusiveMinimum: 0,
+            exclusiveMaximum: 10,
+        })).toEqual({
+            type: 'integer',
+            minimum: 1,
+            maximum: 9,
+        });
+
+        expect(sanitizeGeminiSchema({
+            type: 'INTEGER',
+            exclusiveMinimum: 0,
+            minimum: 5,
+            exclusiveMaximum: 20,
+            maximum: 15,
+        })).toEqual({
+            type: 'INTEGER',
+            minimum: 5,
+            maximum: 15,
+        });
+
+        expect(sanitizeGeminiSchema({
+            type: 'integer',
+            exclusiveMinimum: 5,
+            minimum: 2,
+            exclusiveMaximum: 10,
+            maximum: 20,
+        })).toEqual({
+            type: 'integer',
+            minimum: 6,
+            maximum: 9,
+        });
+
+        expect(sanitizeGeminiSchema({
+            type: 'number',
+            exclusiveMinimum: 0,
+            exclusiveMaximum: 30,
+        })).toEqual({
+            type: 'number',
+        });
+    });
+
+    it('normalizes const/enum only for STRING schemas, adds type=string when absent, and strips enum on non-string types', () => {
+        expect(sanitizeGeminiSchema({ type: 'string', const: 'create_mr' })).toEqual({
+            type: 'string',
+            enum: ['create_mr'],
+        });
+
+        expect(sanitizeGeminiSchema({ const: 1 })).toEqual({
+            type: 'string',
+            enum: ['1'],
+        });
+
+        expect(sanitizeGeminiSchema({
+            type: 'STRING',
+            const: 'ignored',
+            enum: ['a', 'b'],
+        })).toEqual({
+            type: 'STRING',
+            enum: ['a', 'b'],
+        });
+
+        expect(sanitizeGeminiSchema({
+            enum: [1, 2, true, null, undefined, 'x'],
+        })).toEqual({
+            type: 'string',
+            enum: ['1', '2', 'true', 'x'],
+        });
+
+        expect(sanitizeGeminiSchema({ type: 'integer', const: 1 })).toEqual({
+            type: 'integer',
+        });
+
+        expect(sanitizeGeminiSchema({ type: 'integer', enum: [1, 2, 3] })).toEqual({
+            type: 'integer',
+        });
+
+        expect(sanitizeGeminiSchema({ type: 'boolean', enum: [true, false] })).toEqual({
+            type: 'boolean',
+        });
+    });
+
+    it('normalizes type arrays with null and multiple types without emitting bare or parent-level nullable alongside anyOf', () => {
+        expect(sanitizeGeminiSchema({
+            type: ['string', 'null'],
+            description: 'Nullable string',
+        })).toEqual({
+            type: 'string',
+            nullable: true,
+            description: 'Nullable string',
+        });
+
+        expect(sanitizeGeminiSchema({
+            type: ['integer', 'null'],
+            exclusiveMinimum: 0,
+        })).toEqual({
+            type: 'integer',
+            nullable: true,
+            minimum: 1,
+        });
+
+        expect(sanitizeGeminiSchema({
+            type: ['null'],
+        })).toEqual({});
+
+        expect(sanitizeGeminiSchema({
+            type: ['string', 'integer'],
+        })).toEqual({
+            anyOf: [{ type: 'string' }, { type: 'integer' }],
+        });
+
+        expect(sanitizeGeminiSchema({
+            type: ['string', 'integer', 'null'],
+        })).toEqual({
+            anyOf: [
+                { type: 'string', nullable: true },
+                { type: 'integer', nullable: true },
+            ],
+        });
+    });
+
+    it('normalizes oneOf/anyOf recursively, filters non-object entries, and falls back when empty', () => {
+        expect(sanitizeGeminiSchema({
+            oneOf: [
+                { type: 'string', $schema: 'draft', additionalProperties: false },
+                null,
+                'not-an-object',
+                ['nested-array'],
+                { type: 'integer', exclusiveMinimum: 0 },
+            ],
+        })).toEqual({
+            anyOf: [
+                { type: 'string' },
+                { type: 'integer', minimum: 1 },
+            ],
+        });
+
+        expect(sanitizeGeminiSchema({
+            anyOf: [{ type: 'string', default: 'x' }],
+            oneOf: [{ type: 'integer' }],
+        })).toEqual({
+            anyOf: [{ type: 'string' }],
+        });
+
+        expect(sanitizeGeminiSchema({
+            anyOf: [null, 42, []],
+            oneOf: [{ type: 'boolean', default: true }],
+        })).toEqual({
+            anyOf: [{ type: 'boolean' }],
+        });
+
+        expect(sanitizeGeminiSchema({
+            type: ['string', 'integer', 'null'],
+            anyOf: [],
+            oneOf: [null, 'bad'],
+        })).toEqual({
+            anyOf: [
+                { type: 'string', nullable: true },
+                { type: 'integer', nullable: true },
+            ],
+        });
+
+        expect(sanitizeGeminiSchema({
+            anyOf: [],
+            oneOf: [null],
+        })).toEqual({});
+    });
+
+    it('recursively sanitizes nested properties, items, anyOf, passes through example verbatim, and strips unsupported keywords', () => {
+        const schema = {
+            $schema: 'http://json-schema.org/draft-07/schema#',
+            $defs: { shared: { type: 'string' } },
+            definitions: { old: { type: 'number' } },
+            type: 'object',
+            additionalProperties: false,
+            default: {},
+            examples: [{ items: ['a'] }],
+            uniqueItems: true,
+            multipleOf: 2,
+            propertyNames: { pattern: '^[a-z]+$' },
+            example: {
+                default: 'keep-me',
+                additionalProperties: false,
+                $schema: 'keep-me',
+                exclusiveMinimum: 0,
+                nested: { uniqueItems: true },
+            },
+            properties: {
+                tags: {
+                    type: 'array',
+                    uniqueItems: true,
+                    items: {
+                        type: 'object',
+                        additionalProperties: false,
+                        properties: {
+                            id: { type: 'integer', exclusiveMinimum: 0, multipleOf: 1 },
+                        },
+                        required: ['id', 123 as unknown as string],
+                    },
+                },
+                payload: {
+                    anyOf: [
+                        { type: 'object', additionalProperties: { type: 'string' }, properties: { key: { type: 'string', default: 'k' } } },
+                        { type: 'null' },
+                    ],
+                },
+            },
+        };
+
+        expect(sanitizeGeminiSchema(schema)).toEqual({
+            type: 'object',
+            example: {
+                default: 'keep-me',
+                additionalProperties: false,
+                $schema: 'keep-me',
+                exclusiveMinimum: 0,
+                nested: { uniqueItems: true },
+            },
+            properties: {
+                tags: {
+                    type: 'array',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            id: { type: 'integer', minimum: 1 },
+                        },
+                        required: ['id'],
+                    },
+                },
+                payload: {
+                    anyOf: [
+                        { type: 'object', properties: { key: { type: 'string' } } },
+                        { type: 'null' },
+                    ],
+                },
+            },
+        });
+    });
+
+    it('sanitizes tool inputSchemas in GeminiClient.chat request payloads', async () => {
+        const bodies: Record<string, unknown>[] = [];
+        vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+            bodies.push(JSON.parse(String(init.body)));
+            return Response.json({ candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] });
+        }));
+
+        const client = new GeminiClient({ apiKey: 'key', model: 'gemini-3-pro' });
+        await client.chat({
+            messages: [userMessage('run pipeline')],
+            tools: [
+                {
+                    name: 'gitlab',
+                    description: 'GitLab operations',
+                    inputSchema: {
+                        type: 'object',
+                        additionalProperties: false,
+                        properties: {
+                            action: { type: 'string', enum: ['pipeline', 'play_pipeline_job'] },
+                            pipelineId: { type: 'integer', exclusiveMinimum: 0, maximum: 9007199254740991 },
+                            headers: { type: ['object', 'null'], additionalProperties: { type: 'string' } },
+                        },
+                        required: ['action'],
+                    },
+                },
+            ],
+        });
+
+        const tools = bodies[0].tools as Array<{ functionDeclarations: Array<Record<string, unknown>> }>;
+        expect(tools[0].functionDeclarations[0].parameters).toEqual({
+            type: 'object',
+            properties: {
+                action: { type: 'string', enum: ['pipeline', 'play_pipeline_job'] },
+                pipelineId: { type: 'integer', minimum: 1, maximum: 9007199254740991 },
+                headers: { type: 'object', nullable: true },
+            },
+            required: ['action'],
+        });
     });
 });

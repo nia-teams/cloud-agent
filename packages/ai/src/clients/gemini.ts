@@ -6,20 +6,161 @@ import { readBoundedErrorBody, sanitizeUpstreamErrorBody } from './openai.js';
 import type { ILLMClient, LLMChatRequest, LLMChatResponse, LLMToolCall, ReasoningEffort, StreamDelta, ChatDefaults, } from '../types.js';
 import { scopeLogger, type Logger } from '../logger.js';
 const LOCAL_TOOL_CALL_ID_PREFIX = 'gemini-local:';
-const UNSUPPORTED_SCHEMA_FIELDS = Object.freeze(['additionalProperties', '$schema', 'default']);
-function stripUnsupportedSchemaFields(schema: unknown): unknown {
-    if (schema === null || schema === undefined || typeof schema !== 'object') {
+/**
+ * Fields copied directly from JSON Schema to Gemini `v1beta` `message Schema`
+ * (googleapis/googleapis `google/ai/generativelanguage/v1beta/content.proto`).
+ *
+ * Full 21-field allowlist covered by `sanitizeGeminiSchema`:
+ * - Direct scalar/constraint/passthrough (14): format, title, description,
+ *   nullable, pattern, minimum, maximum, minLength, maxLength, minItems,
+ *   maxItems, minProperties, maxProperties, example
+ * - Normalized / recursive (7): type, enum, required, propertyOrdering,
+ *   properties, items, anyOf
+ *
+ * Note: proto field #22 (`default`) is intentionally stripped because Google
+ * ignores it during validation and older Gemini endpoints / proxies reject it.
+ */
+const GEMINI_DIRECT_SCHEMA_FIELDS = [
+    'format',
+    'title',
+    'description',
+    'nullable',
+    'pattern',
+    'minimum',
+    'maximum',
+    'minLength',
+    'maxLength',
+    'minItems',
+    'maxItems',
+    'minProperties',
+    'maxProperties',
+    'example',
+] as const;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function sanitizeSchemaUnion(candidates: unknown): Record<string, unknown>[] | undefined {
+    if (!Array.isArray(candidates)) {
+        return undefined;
+    }
+    const sanitized = candidates
+        .filter(isPlainObject)
+        .map((item) => sanitizeGeminiSchema(item) as Record<string, unknown>);
+    return sanitized.length > 0 ? sanitized : undefined;
+}
+
+/**
+ * Normalizes and filters an arbitrary JSON Schema object to the strict
+ * allowlist accepted by Gemini `v1beta` `FunctionDeclaration.parameters`.
+ */
+export function sanitizeGeminiSchema(schema: unknown): unknown {
+    if (!isPlainObject(schema)) {
         return schema;
     }
-    if (Array.isArray(schema)) {
-        return schema.map(stripUnsupportedSchemaFields);
-    }
+
     const result: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(schema as Record<string, unknown>)) {
-        if (UNSUPPORTED_SCHEMA_FIELDS.includes(key))
-            continue;
-        result[key] = stripUnsupportedSchemaFields(value);
+
+    for (const field of GEMINI_DIRECT_SCHEMA_FIELDS) {
+        if (schema[field] !== undefined) {
+            // `example` is google.protobuf.Value and must be passed through verbatim.
+            result[field] = schema[field];
+        }
     }
+
+    let multiTypeRemaining: string[] | undefined;
+    let multiTypeHasNull = false;
+    if (typeof schema.type === 'string') {
+        result.type = schema.type;
+    } else if (Array.isArray(schema.type)) {
+        const types = schema.type.filter((t): t is string => typeof t === 'string');
+        const hasNull = types.some((t) => t.toLowerCase() === 'null');
+        const remaining = types.filter((t) => t.toLowerCase() !== 'null');
+        if (remaining.length === 1) {
+            result.type = remaining[0];
+            if (hasNull) {
+                result.nullable = true;
+            }
+        } else if (remaining.length > 1) {
+            multiTypeRemaining = remaining;
+            multiTypeHasNull = hasNull;
+        }
+    }
+
+    const isIntegerType = typeof result.type === 'string' && result.type.toLowerCase() === 'integer';
+    if (isIntegerType) {
+        if (typeof schema.exclusiveMinimum === 'number' && Number.isFinite(schema.exclusiveMinimum)) {
+            const minBound = Math.floor(schema.exclusiveMinimum) + 1;
+            if (typeof result.minimum !== 'number' || minBound > result.minimum) {
+                result.minimum = minBound;
+            }
+        }
+        if (typeof schema.exclusiveMaximum === 'number' && Number.isFinite(schema.exclusiveMaximum)) {
+            const maxBound = Math.ceil(schema.exclusiveMaximum) - 1;
+            if (typeof result.maximum !== 'number' || maxBound < result.maximum) {
+                result.maximum = maxBound;
+            }
+        }
+    }
+
+    let normalizedEnum: string[] | undefined;
+    if (Array.isArray(schema.enum)) {
+        const items = schema.enum
+            .filter((v) => v !== null && v !== undefined)
+            .map((v) => (typeof v === 'string' ? v : String(v)));
+        if (items.length > 0) {
+            normalizedEnum = items;
+        }
+    } else if ('const' in schema && schema.const !== null && schema.const !== undefined) {
+        normalizedEnum = [typeof schema.const === 'string' ? schema.const : String(schema.const)];
+    }
+
+    // Gemini v1beta only permits `enum` on STRING schemas.
+    if (normalizedEnum) {
+        if (result.type === undefined) {
+            result.type = 'string';
+            result.enum = normalizedEnum;
+        } else if (typeof result.type === 'string' && result.type.toLowerCase() === 'string') {
+            result.enum = normalizedEnum;
+        }
+    }
+
+    if (Array.isArray(schema.propertyOrdering)) {
+        const ordering = schema.propertyOrdering.filter((v): v is string => typeof v === 'string');
+        if (ordering.length > 0) {
+            result.propertyOrdering = ordering;
+        }
+    }
+
+    if (isPlainObject(schema.properties)) {
+        // Keys of `properties` are user-defined parameter names (e.g. `default`,
+        // `additionalProperties`, `exclusiveMinimum`) and must never be filtered.
+        const sanitizedProps: Record<string, unknown> = {};
+        for (const [propName, propSchema] of Object.entries(schema.properties)) {
+            sanitizedProps[propName] = sanitizeGeminiSchema(propSchema);
+        }
+        result.properties = sanitizedProps;
+    }
+
+    if (Array.isArray(schema.required)) {
+        const required = schema.required.filter((v): v is string => typeof v === 'string');
+        if (required.length > 0) {
+            result.required = required;
+        }
+    }
+
+    if (isPlainObject(schema.items)) {
+        result.items = sanitizeGeminiSchema(schema.items);
+    }
+
+    const unionBranches = sanitizeSchemaUnion(schema.anyOf) ?? sanitizeSchemaUnion(schema.oneOf);
+    if (unionBranches) {
+        result.anyOf = unionBranches;
+    } else if (multiTypeRemaining) {
+        result.anyOf = multiTypeRemaining.map((t) => (multiTypeHasNull ? { type: t, nullable: true } : { type: t }));
+    }
+
     return result;
 }
 type GeminiThinkingLevel = 'LOW' | 'MEDIUM' | 'HIGH' | 'XHIGH';
@@ -200,7 +341,7 @@ export class GeminiClient implements ILLMClient {
                     functionDeclarations: tools.map((t) => ({
                         name: t.name,
                         description: t.description,
-                        parameters: stripUnsupportedSchemaFields(t.inputSchema),
+                        parameters: sanitizeGeminiSchema(t.inputSchema),
                     })),
                 },
             ];
