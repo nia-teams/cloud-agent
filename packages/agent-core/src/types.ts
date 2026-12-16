@@ -28,6 +28,8 @@ export interface StoreMediaInput {
     type: MediaModality;
     mimeType: string;
     sizeBytes?: number;
+    timestampSeconds?: number;
+    startSeconds?: number;
 }
 export interface ToolContext {
     /** Save media and return its reference. Rejects if the input cannot be stored or sent to the current model. */
@@ -50,6 +52,8 @@ export interface Tool {
     description: string;
     inputSchema: Record<string, unknown>;
     deferLoading?: boolean;
+    /** Omit from `ToolDefinition[]` sent to the LLM while keeping the tool executable for provider-native calls (e.g. OpenAI Responses `video_read`). */
+    omitFromToolDefinitions?: boolean;
     execute(input: Record<string, unknown>, ctx: ToolContext): Promise<string | ToolExecutionResult>;
 }
 export type AgentEvent = StreamEvent;

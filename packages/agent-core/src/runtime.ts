@@ -670,7 +670,7 @@ export class AgentRuntime {
                         logger.warn({ sessionId, turnId, names: namesToResolve, err }, 'resolveToolDefinitions threw · activation dropped for this iteration · turn continues');
                     }
                 }
-                const toolDefs: ToolDefinition[] = state.tools.map(toToolDef);
+                const toolDefs: ToolDefinition[] = state.tools.filter((t) => !t.omitFromToolDefinitions).map(toToolDef);
                 const llmMessages: AgentMessage[] = isWrapUpCall
                     ? [...llmReadyMessages, {
                         type: 'event', eventType: 'runtime.max_iterations_wrap_up',
@@ -1121,7 +1121,16 @@ export class AgentRuntime {
                         toolCallId: tc.id,
                         content: resultContent,
                         ...(resultGuidance.length > 0 ? { guidance: resultGuidance } : {}),
-                        ...(resultMedia?.length ? { media: resultMedia.map(({ type, mediaId, mimeType, sizeBytes }) => ({ type, mediaId, mimeType, sizeBytes })) } : {}),
+                        ...(resultMedia?.length ? {
+                            media: resultMedia.map(({ type, mediaId, mimeType, sizeBytes, timestampSeconds, startSeconds }) => ({
+                                type,
+                                mediaId,
+                                mimeType,
+                                sizeBytes,
+                                ...(typeof timestampSeconds === 'number' && Number.isFinite(timestampSeconds) ? { timestampSeconds } : {}),
+                                ...(typeof startSeconds === 'number' && Number.isFinite(startSeconds) ? { startSeconds } : {}),
+                            })),
+                        } : {}),
                         isError,
                         turnId,
                         timestamp: new Date(),

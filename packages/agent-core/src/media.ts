@@ -47,7 +47,14 @@ export async function storeToolMedia(store: MediaStore, input: StoreMediaInput, 
         if (!isHttpsUrl(url))
             throw new Error(`The media store could not provide a public URL for ${type} media.`);
     }
-    return { type, mediaId, mimeType, sizeBytes };
+    return {
+        type,
+        mediaId,
+        mimeType,
+        sizeBytes,
+        ...(typeof input.timestampSeconds === 'number' && Number.isFinite(input.timestampSeconds) ? { timestampSeconds: input.timestampSeconds } : {}),
+        ...(typeof input.startSeconds === 'number' && Number.isFinite(input.startSeconds) ? { startSeconds: input.startSeconds } : {}),
+    };
 }
 
 export function hasMediaRefs(message: AgentMessage): message is (EventMessage | ToolMessage) & { media: MediaRef[] } {
@@ -66,8 +73,12 @@ export async function resolveRequestMedia(messages: AgentMessage[], store: Media
         const { media, ...messageWithoutRefs } = message;
         const resolvedMedia: ResolvedMediaPart[] = [];
         const notes: string[] = [];
-        for (const { type, mediaId, mimeType, sizeBytes } of media) {
+        for (const { type, mediaId, mimeType, sizeBytes, timestampSeconds, startSeconds } of media) {
             signal.throwIfAborted();
+            const timing = {
+                ...(typeof timestampSeconds === 'number' && Number.isFinite(timestampSeconds) ? { timestampSeconds } : {}),
+                ...(typeof startSeconds === 'number' && Number.isFinite(startSeconds) ? { startSeconds } : {}),
+            };
             const transport = mediaInput?.[type];
             let unavailable: string;
             try {
@@ -89,7 +100,7 @@ export async function resolveRequestMedia(messages: AgentMessage[], store: Media
                 else if (transport === 'url') {
                     const url = await store.getPublicUrl(mediaId);
                     if (isHttpsUrl(url)) {
-                        resolvedMedia.push({ type, url, mimeType });
+                        resolvedMedia.push({ type, url, mimeType, ...timing });
                         continue;
                     }
                     unavailable = `${type} public URL is missing or expired`;
@@ -114,7 +125,7 @@ export async function resolveRequestMedia(messages: AgentMessage[], store: Media
                                 unavailable = overBudget;
                             }
                             else {
-                                resolvedMedia.push({ type, url: `data:${mimeType};base64,${base64}`, mimeType });
+                                resolvedMedia.push({ type, url: `data:${mimeType};base64,${base64}`, mimeType, ...timing });
                                 remaining -= decodedBytes;
                                 continue;
                             }

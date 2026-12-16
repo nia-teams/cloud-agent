@@ -1,8 +1,9 @@
 import { assertCanonicalMessages } from './types.js';
 import type { ProviderAdapter, AdapterCapabilities } from './types.js';
-import type { OutboundAgentMessage, ResolvedMediaPart, } from '@nia-teams/ai/protocol';
+import type { OutboundAgentMessage, ResolvedMediaPart, } from '../protocol/types.js';
 import { mergeSystemInjectionsIntoFollowingMessage } from './system-injection.js';
-import { renderAiPostContexts } from '@nia-teams/ai/protocol';
+import { renderAiPostContexts } from '../protocol/ai-post-context.js';
+import { isResponsesVideoToolName } from '../protocol/responses-video.js';
 import { parseMediaUrl, unsupportedMedia } from './media.js';
 type MediaSource = ReturnType<typeof parseMediaUrl>;
 type ImageBlock = { type: 'image'; source: MediaSource };
@@ -57,6 +58,7 @@ export class AnthropicAdapter implements ProviderAdapter {
             ? messages
             : mergeSystemInjectionsIntoFollowingMessage(messages);
         const result: AnthropicMessage[] = [];
+        const skippedVideoCallIds = new Set<string>();
         const toolResults: ToolResultBlock[] = [];
         const toolDocuments: DocumentBlock[] = [];
         const eventBlocks: AnthropicContentBlock[] = [];
@@ -98,6 +100,10 @@ export class AnthropicAdapter implements ProviderAdapter {
                 }
                 if (msg.toolCalls) {
                     for (const tc of msg.toolCalls) {
+                        if (isResponsesVideoToolName(tc.name)) {
+                            skippedVideoCallIds.add(tc.id);
+                            continue;
+                        }
                         let input: unknown;
                         try {
                             input = JSON.parse(tc.arguments);
@@ -118,6 +124,8 @@ export class AnthropicAdapter implements ProviderAdapter {
                     result.push({ role: 'assistant', content });
             }
             else if (msg.type === 'tool') {
+                if (skippedVideoCallIds.has(msg.toolCallId))
+                    continue;
                 const text = [msg.content, renderAiPostContexts(msg.guidance)].filter(Boolean).join('\n\n');
                 const images: ImageBlock[] = [];
                 for (const part of msg.resolvedMedia ?? []) {

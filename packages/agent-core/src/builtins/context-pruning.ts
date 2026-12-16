@@ -291,6 +291,8 @@ export function createContextPruningPlugin(options: ContextPrunerOptions = {}): 
             return {
                 transformContext: ({ messages, state, model, contextWindow }) => {
                     const overhead = state.systemPrompt.length + state.tools.reduce((sum, tool) => {
+                        if (tool.omitFromToolDefinitions)
+                            return sum;
                         try {
                             return sum + (tool.description?.length ?? 0) + JSON.stringify(tool.inputSchema).length;
                         }

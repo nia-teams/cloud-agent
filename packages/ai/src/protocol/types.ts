@@ -16,6 +16,10 @@ export interface MediaRef {
     mediaId: string;
     mimeType: string;
     sizeBytes: number;
+    /** Frame timestamp in seconds (e.g. for OpenAI Responses video_read_call frames). */
+    timestampSeconds?: number;
+    /** Audio segment start offset in seconds (e.g. for OpenAI Responses video_read_call audio). */
+    startSeconds?: number;
 }
 export interface ResolvedMediaPart {
     type: MediaModality;
@@ -24,6 +28,10 @@ export interface ResolvedMediaPart {
     /** Stable media identifier when using reference transport. */
     mediaId?: string;
     mimeType?: string;
+    /** Frame timestamp in seconds (e.g. for OpenAI Responses video_read_call frames). */
+    timestampSeconds?: number;
+    /** Audio segment start offset in seconds (e.g. for OpenAI Responses video_read_call audio). */
+    startSeconds?: number;
 }
 export interface ToolExecutionResult {
     content: string;

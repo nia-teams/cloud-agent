@@ -1,8 +1,9 @@
 import { assertCanonicalMessages } from './types.js';
 import type { ProviderAdapter } from './types.js';
-import type { OutboundAgentMessage, AssistantMessage, ResolvedMediaPart, } from '@nia-teams/ai/protocol';
+import type { OutboundAgentMessage, AssistantMessage, ResolvedMediaPart, } from '../protocol/types.js';
 import { mergeSystemInjectionsIntoFollowingMessage } from './system-injection.js';
-import { renderAiPostContexts } from '@nia-teams/ai/protocol';
+import { renderAiPostContexts } from '../protocol/ai-post-context.js';
+import { isResponsesVideoToolName } from '../protocol/responses-video.js';
 interface OpenAIMessage {
     role: 'system' | 'user' | 'assistant' | 'tool';
     content: string | null | Array<{
@@ -29,6 +30,7 @@ interface OpenAIMessage {
         };
     }>;
     tool_call_id?: string;
+    is_error?: boolean;
     resolvedMedia?: ResolvedMediaPart[];
     reasoning_content?: string;
     reasoning_details?: AssistantMessage['reasoningDetails'];
@@ -38,6 +40,7 @@ export class OpenAIAdapter implements ProviderAdapter {
     fromStorage(messages: OutboundAgentMessage[], _systemPrompt: string, currentModel?: string): unknown[] {
         assertCanonicalMessages(messages);
         const result: OpenAIMessage[] = [];
+        const skippedVideoCallIds = new Set<string>();
         const flattened = mergeSystemInjectionsIntoFollowingMessage(messages);
         for (const msg of flattened) {
             if (msg.type === 'event') {
@@ -61,12 +64,25 @@ export class OpenAIAdapter implements ProviderAdapter {
                     role: 'assistant',
                     content: msg.content,
                 };
+                let skippedVideoCall = false;
                 if (msg.toolCalls && msg.toolCalls.length > 0) {
-                    assistantMsg.tool_calls = msg.toolCalls.map((tc) => ({
-                        id: tc.id,
-                        type: 'function' as const,
-                        function: { name: tc.name, arguments: tc.arguments },
-                    }));
+                    const keptToolCalls = this.target === 'chat'
+                        ? msg.toolCalls.filter((tc) => {
+                            if (isResponsesVideoToolName(tc.name)) {
+                                skippedVideoCallIds.add(tc.id);
+                                skippedVideoCall = true;
+                                return false;
+                            }
+                            return true;
+                        })
+                        : msg.toolCalls;
+                    if (keptToolCalls.length > 0) {
+                        assistantMsg.tool_calls = keptToolCalls.map((tc) => ({
+                            id: tc.id,
+                            type: 'function' as const,
+                            function: { name: tc.name, arguments: tc.arguments },
+                        }));
+                    }
                 }
                 const isCurrentModel = !currentModel || !msg.model || msg.model === currentModel;
                 const reasoningModel = msg.usedFallbackModel ?? msg.model;
@@ -98,9 +114,15 @@ export class OpenAIAdapter implements ProviderAdapter {
                 if (msg.reasoning && isCurrentModel && (!msg.reasoningDetails || hasStructuredReasoningDetail || !validReasoningDetails)) {
                     assistantMsg.reasoning_content = msg.reasoning;
                 }
+                if (skippedVideoCall && !assistantMsg.content && !assistantMsg.tool_calls?.length) {
+                    continue;
+                }
                 result.push(assistantMsg);
             }
             else if (msg.type === 'tool') {
+                if (this.target === 'chat' && skippedVideoCallIds.has(msg.toolCallId)) {
+                    continue;
+                }
                 let hasMatchingAssistant = false;
                 for (let i = result.length - 1; i >= 0; i--) {
                     const prevMsg = result[i];
@@ -115,6 +137,7 @@ export class OpenAIAdapter implements ProviderAdapter {
                     result.push({
                         role: 'tool',
                         tool_call_id: msg.toolCallId,
+                        ...(this.target === 'responses' && msg.isError ? { is_error: true } : {}),
                         ...(msg.resolvedMedia?.length ? { resolvedMedia: msg.resolvedMedia } : {}),
                         content: [msg.content, renderAiPostContexts(msg.guidance)].filter(Boolean).join('\n\n'),
                     });

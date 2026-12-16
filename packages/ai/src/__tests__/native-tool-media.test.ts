@@ -197,11 +197,7 @@ describe('native tool-result wire serialization', () => {
         const refB: ResolvedMediaPart = { type: 'video', mediaId: 'vid_b', mimeType: 'video/mp4', url: '' };
         const messages = batch([refA], [{ type: 'image', url: uris.image[0] }, refB]);
         messages[3] = { type: 'event', eventType: 'user', content: 'Watch', timestamp, resolvedMedia: [refA] };
-        const videoRead = {
-            getMetadata: async () => ({ duration_seconds: 10, width: 1280, height: 720, source_fps: 30, has_audio: true }),
-            readVideo: async () => ({}),
-        };
-        await new ResponsesClient({ ...options, videoRead }).chat({ messages });
+        await new ResponsesClient({ ...options, videoRead: true }).chat({ messages });
         expect(bodies[0].input.slice(2)).toEqual([
             { type: 'function_call_output', call_id: 'a', output: 'Result a' },
             { type: 'function_call_output', call_id: 'b', output: [
@@ -220,7 +216,7 @@ describe('native tool-result wire serialization', () => {
         const { fetch } = capture({});
         const refOnly: ResolvedMediaPart = { type: 'video', mediaId: 'vid_a', mimeType: 'video/mp4', url: '' };
         await expect(new ResponsesClient(options).chat({ messages: batch([refOnly], []) }))
-            .rejects.toThrow('ResponsesClient requires videoRead handler for reference video media');
+            .rejects.toThrow('ResponsesClient requires videoRead: true for reference video media');
         expect(fetch).not.toHaveBeenCalled();
 
         const { bodies } = capture({ id: 'response', status: 'completed', output: [] });

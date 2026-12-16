@@ -1,8 +1,9 @@
 import { assertCanonicalMessages } from './types.js';
 import type { ProviderAdapter } from './types.js';
-import type { OutboundAgentMessage, ResolvedMediaPart } from '@nia-teams/ai/protocol';
+import type { OutboundAgentMessage, ResolvedMediaPart } from '../protocol/types.js';
 import { mergeSystemInjectionsIntoFollowingMessage } from './system-injection.js';
-import { renderAiPostContexts } from '@nia-teams/ai/protocol';
+import { renderAiPostContexts } from '../protocol/ai-post-context.js';
+import { isResponsesVideoToolName } from '../protocol/responses-video.js';
 import { parseMediaUrl } from './media.js';
 interface GeminiPart {
     inlineData?: {
@@ -86,6 +87,7 @@ export class GeminiAdapter implements ProviderAdapter {
     fromStorage(messages: OutboundAgentMessage[], _systemPrompt: string, _currentModel?: string): unknown[] {
         assertCanonicalMessages(messages);
         const result: GeminiContent[] = [];
+        const skippedVideoCallIds = new Set<string>();
         const flattened = mergeSystemInjectionsIntoFollowingMessage(messages);
         const pendingToolMedia: GeminiPart[] = [];
         const pendingToolGuidance: GeminiPart[] = [];
@@ -121,16 +123,25 @@ export class GeminiAdapter implements ProviderAdapter {
             }
             else if (msg.type === 'assistant') {
                 const parts: GeminiPart[] = [];
+                let skippedVideoCall = false;
+                const keptToolCalls = msg.toolCalls?.filter((tc) => {
+                    if (isResponsesVideoToolName(tc.name)) {
+                        skippedVideoCallIds.add(tc.id);
+                        skippedVideoCall = true;
+                        return false;
+                    }
+                    return true;
+                }) ?? [];
                 if (msg.content) {
                     const textPart: GeminiPart = { text: msg.content };
-                    if (msg.reasoningSignature && !msg.toolCalls?.length) {
+                    if (msg.reasoningSignature && keptToolCalls.length === 0) {
                         textPart.thoughtSignature = msg.reasoningSignature;
                     }
                     parts.push(textPart);
                 }
-                if (msg.toolCalls && msg.toolCalls.length > 0) {
-                    for (let i = 0; i < msg.toolCalls.length; i++) {
-                        const tc = msg.toolCalls[i];
+                if (keptToolCalls.length > 0) {
+                    for (let i = 0; i < keptToolCalls.length; i++) {
+                        const tc = keptToolCalls[i];
                         let args: Record<string, unknown>;
                         try {
                             const parsed = JSON.parse(tc.arguments);
@@ -155,6 +166,8 @@ export class GeminiAdapter implements ProviderAdapter {
                     }
                 }
                 if (parts.length === 0) {
+                    if (skippedVideoCall)
+                        continue;
                     parts.push({
                         text: '',
                         ...(msg.reasoningSignature ? { thoughtSignature: msg.reasoningSignature } : {}),
@@ -163,6 +176,8 @@ export class GeminiAdapter implements ProviderAdapter {
                 this.pushMerged(result, { role: 'model', parts });
             }
             else if (msg.type === 'tool') {
+                if (skippedVideoCallIds.has(msg.toolCallId))
+                    continue;
                 const funcName = this.findToolCallName(messages, msg.toolCallId);
                 let responseObj: Record<string, unknown>;
                 if (msg.isError) {

@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
-import { AgentRuntime, InMemoryMediaStore } from '../index.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ResponsesClient } from '@nia-teams/ai';
+import { AgentRuntime, InMemoryMediaStore, RESPONSES_VIDEO_METADATA_TOOL_NAME, RESPONSES_VIDEO_READ_TOOL_NAME } from '../index.js';
 import type { AgentRuntimeConfig, MediaInputConfig, MediaRef, StoreMediaInput, Tool, ToolMessage } from '../index.js';
 import { MemoryStore, MockLLMClient, userEvent } from './fixtures.js';
 
@@ -346,5 +347,84 @@ describe('native tool media', () => {
         expect(outbound.resolvedMedia).toBeUndefined();
         expect(outbound.content).toContain('reference transport is only supported for video media');
         expect(outbound.content).toContain('video reference mediaId is missing');
+    });
+
+    describe('outer-loop Responses video_read', () => {
+        afterEach(() => vi.unstubAllGlobals());
+
+        it('runs read -> video_metadata_call -> video_read_call -> normal tool -> Turn 2 with omitFromToolDefinitions, timestamps, and byte-stable prefix', async () => {
+            const requests: Array<Record<string, any>> = [];
+            const sse = (items: unknown[], textDelta?: string) => {
+                const events: Array<Record<string, unknown>> = items.map((item, output_index) => ({ type: 'response.output_item.done', output_index, item }));
+                if (textDelta) events.push({ type: 'response.output_text.delta', output_index: items.length - 1, content_index: 0, delta: textDelta });
+                events.push({ type: 'response.completed', response: { id: `r_${requests.length}`, status: 'completed', output: items } });
+                return new Response(events.map(e => `data: ${JSON.stringify(e)}\n\n`).join('') + 'data: [DONE]\n\n', { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+            };
+
+            let videoId = '';
+            vi.stubGlobal('fetch', vi.fn(async (_u: string, init: RequestInit) => {
+                requests.push(JSON.parse(init.body as string));
+                switch (requests.length) {
+                    case 1: return sse([{ id: 'fc_1', type: 'function_call', call_id: 'c_read', name: 'read', arguments: '{"path":"clip.mp4"}', status: 'completed' }]);
+                    case 2: return sse([{ id: 'vmc_1', type: 'video_metadata_call', call_id: 'c_meta', execution: 'client', video_id: videoId, status: 'completed' }]);
+                    case 3: return sse([{ id: 'vrc_1', type: 'video_read_call', call_id: 'c_vr', execution: 'client', video_id: videoId, start_seconds: 0, end_seconds: 3, status: 'completed' }]);
+                    case 4: return sse([{ id: 'fc_2', type: 'function_call', call_id: 'c_note', name: 'note', arguments: '{"text":"cat"}', status: 'completed' }]);
+                    case 5: return sse([{ id: 'm_1', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Orange cat.' }] }], 'Orange cat.');
+                    default: return sse([{ id: 'm_2', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Orange.' }] }], 'Orange.');
+                }
+            }));
+
+            const store = new MemoryStore([userEvent('What is in clip.mp4?')]);
+            const client = new ResponsesClient({ apiKey: 'test', baseURL: 'https://api.example/v1', model: 'gpt-5.6', videoRead: true });
+            const tools: Tool[] = [
+                {
+                    name: 'read', description: 'Read', inputSchema: { type: 'object', properties: {} },
+                    execute: async (_i, ctx) => {
+                        const ref = await ctx.storeMedia!({ type: 'video', mimeType: 'video/mp4', bytes: Buffer.from('mp4') });
+                        videoId = ref.mediaId;
+                        return { content: 'Attached', media: [ref] };
+                    },
+                },
+                { name: 'note', description: 'Note', inputSchema: { type: 'object', properties: {} }, execute: async (i) => `Noted: ${String(i.text)}` },
+                {
+                    name: RESPONSES_VIDEO_METADATA_TOOL_NAME, description: 'Meta', inputSchema: { type: 'object', properties: {} }, omitFromToolDefinitions: true,
+                    execute: async () => '{"duration_seconds":10,"width":1280,"height":720,"source_fps":30,"has_audio":true}',
+                },
+                {
+                    name: RESPONSES_VIDEO_READ_TOOL_NAME, description: 'Read video', inputSchema: { type: 'object', properties: {} }, omitFromToolDefinitions: true,
+                    execute: async (_i, ctx) => ({
+                        content: '',
+                        media: [
+                            await ctx.storeMedia!({ type: 'image', mimeType: 'image/jpeg', bytes: Buffer.from('jpg0'), timestampSeconds: 0.5 }),
+                            await ctx.storeMedia!({ type: 'audio', mimeType: 'audio/wav', bytes: Buffer.from('wav0'), startSeconds: 0 }),
+                        ],
+                    }),
+                },
+            ];
+
+            const runtime = new AgentRuntime({ store, sessionId: 's', mediaStore: new InMemoryMediaStore(), mediaInput: { image: 'base64', audio: 'base64', video: 'reference' } });
+            await runtime.run({ client, systemPrompt: 'Sys', tools });
+            store.stored.push(userEvent('Color?'));
+            await runtime.run({ client, systemPrompt: 'Sys', tools });
+
+            expect(requests).toHaveLength(6);
+            for (const req of requests) {
+                expect(req.tools.map((t: Record<string, unknown>) => t.name ?? t.type)).toEqual(['read', 'note', 'video_read']);
+            }
+            const vrToolMsg = store.stored.find((m): m is ToolMessage => m.type === 'tool' && m.toolCallId === 'c_vr')!;
+            expect(vrToolMsg.media).toEqual([
+                { type: 'image', mediaId: expect.any(String), mimeType: 'image/jpeg', sizeBytes: 4, timestampSeconds: 0.5 },
+                { type: 'audio', mediaId: expect.any(String), mimeType: 'audio/wav', sizeBytes: 4, startSeconds: 0 },
+            ]);
+            expect(JSON.stringify(vrToolMsg)).not.toContain('base64');
+            expect(JSON.stringify(requests[5]!.input.slice(0, requests[4]!.input.length))).toBe(JSON.stringify(requests[4]!.input));
+            expect(requests[5]!.input).toContainEqual({
+                type: 'video_read_call_output', call_id: 'c_vr', execution: 'client', status: 'completed',
+                output: {
+                    frames: [{ timestamp_seconds: 0.5, image_url: `data:image/jpeg;base64,${Buffer.from('jpg0').toString('base64')}` }],
+                    audio: { start_seconds: 0, audio_url: `data:audio/wav;base64,${Buffer.from('wav0').toString('base64')}` },
+                },
+            });
+        });
     });
 });
