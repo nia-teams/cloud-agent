@@ -1165,4 +1165,294 @@ describe('ResponsesClient (/v1/responses)', () => {
             }
         });
     });
+
+    describe('video_read (execution: client)', () => {
+        it('appends client video_read tool only when videoRead handler is configured', async () => {
+            const bodies: Array<Record<string, unknown>> = [];
+            vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+                bodies.push(JSON.parse(init.body as string));
+                return Response.json({ id: 'resp_vr_tool', status: 'completed', output: [] });
+            }));
+            const messages = canonicalFixture([{ role: 'user', content: 'hi' }]);
+            const tools = [{ name: 'echo', description: 'Echo', inputSchema: { type: 'object', properties: {} } }];
+
+            await new ResponsesClient({ apiKey: 'test', model: 'gpt-5.6' }).chat({ messages, tools });
+            expect(bodies[0]!.tools).toEqual([
+                { type: 'function', name: 'echo', description: 'Echo', parameters: { type: 'object', properties: {} }, strict: false },
+            ]);
+
+            await new ResponsesClient({
+                apiKey: 'test',
+                model: 'gpt-5.6',
+                webSearch: true,
+                videoRead: {
+                    getMetadata: async () => ({ duration_seconds: 10, width: 1280, height: 720, source_fps: 30, has_audio: true }),
+                    readVideo: async () => ({}),
+                },
+            }).chat({ messages, tools });
+            expect(bodies[1]!.tools).toEqual([
+                { type: 'function', name: 'echo', description: 'Echo', parameters: { type: 'object', properties: {} }, strict: false },
+                { type: 'web_search' },
+                { type: 'video_read', execution: 'client' },
+            ]);
+        });
+
+        it.each([false, true])('runs transparent multi-round video_metadata_call + video_read_call loop, accumulates usage, and isolates reasoningDetails (stream=%s)', async (stream) => {
+            const requests: Array<Record<string, any>> = [];
+            const round1Reasoning = { id: 'rs_1', type: 'reasoning', encrypted_content: 'enc_1', summary: [{ type: 'summary_text', text: 'Inspecting metadata' }] };
+            const metaCall = { id: 'vmc_1', type: 'video_metadata_call', call_id: 'call_meta_1', execution: 'client', video_id: 'vid_42', status: 'completed' };
+            const round2Reasoning = { id: 'rs_2', type: 'reasoning', encrypted_content: 'enc_2', summary: [{ type: 'summary_text', text: 'Reading segments' }] };
+            const readCallA = {
+                id: 'vrc_1', type: 'video_read_call', call_id: 'call_read_1', execution: 'client',
+                video_id: 'vid_42', start_seconds: 0, end_seconds: 5, modalities: ['frames', 'audio'],
+                frames: { fps: 1, max_frames: 5 }, compression: 0.05, status: 'completed',
+            };
+            const readCallB = {
+                id: 'vrc_2', type: 'video_read_call', call_id: 'call_read_2', execution: 'client',
+                video_id: 'vid_42', start_seconds: 5, end_seconds: 10, modalities: ['frames'],
+                frames: { fps: 1 }, compression: 0.05, status: 'completed',
+            };
+            const finalReasoning = { id: 'rs_3', type: 'reasoning', encrypted_content: 'enc_3', summary: [{ type: 'summary_text', text: 'Ready to answer' }] };
+            const finalMessage = { id: 'msg_3', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'The video shows a cat.' }] };
+
+            const responses = [
+                {
+                    id: 'resp_vr_1',
+                    status: 'completed',
+                    output: [round1Reasoning, metaCall],
+                    usage: { input_tokens: 100, output_tokens: 20, input_tokens_details: { cached_tokens: 10, cache_write_tokens: 5 }, output_tokens_details: { reasoning_tokens: 8 } },
+                },
+                {
+                    id: 'resp_vr_2',
+                    status: 'completed',
+                    output: [round2Reasoning, readCallA, readCallB],
+                    usage: { input_tokens: 200, output_tokens: 30, input_tokens_details: { cached_tokens: 80, cache_write_tokens: 15 }, output_tokens_details: { reasoning_tokens: 12 } },
+                },
+                {
+                    id: 'resp_vr_3',
+                    status: 'completed',
+                    output: [finalReasoning, finalMessage],
+                    usage: { input_tokens: 500, output_tokens: 40, input_tokens_details: { cached_tokens: 180 }, output_tokens_details: { reasoning_tokens: 15 } },
+                },
+            ];
+
+            vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+                const idx = requests.length;
+                requests.push(JSON.parse(init.body as string));
+                const resp = responses[idx]!;
+                if (!stream)
+                    return Response.json(resp);
+                const events: Array<{ data: unknown }> = resp.output.map((item, output_index) => ({
+                    data: { type: 'response.output_item.done', output_index, item },
+                }));
+                if (idx === 2) {
+                    events.push({ data: { type: 'response.output_text.delta', output_index: 1, content_index: 0, delta: 'The video shows a cat.' } });
+                }
+                events.push({ data: { type: 'response.completed', response: resp } });
+                return sseResponse(events);
+            }));
+
+            const ac = new AbortController();
+            const getMetadata = vi.fn(async (videoId: string, signal?: AbortSignal) => {
+                expect(videoId).toBe('vid_42');
+                expect(signal).toBe(ac.signal);
+                return { duration_seconds: 12, width: 1920, height: 1080, source_fps: 30, has_audio: true };
+            });
+            const readVideo = vi.fn(async (params: any, signal?: AbortSignal) => {
+                expect(signal).toBe(ac.signal);
+                if (params.start_seconds === 0) {
+                    return {
+                        frames: [{ timestamp_seconds: 0, image_url: 'data:image/jpeg;base64,Zm9v' }],
+                        audio: { start_seconds: 0, audio_url: 'data:audio/wav;base64,YmFy' },
+                    };
+                }
+                return { frames: [{ timestamp_seconds: 5, image_url: 'data:image/jpeg;base64,YmF6' }] };
+            });
+
+            const deltas: Array<{ type: string; content: string }> = [];
+            const client = new ResponsesClient({
+                apiKey: 'test',
+                model: 'gpt-5.6',
+                videoRead: { getMetadata, readVideo },
+            });
+            const result = await client.chat({
+                messages: [{
+                    type: 'event',
+                    eventType: 'user',
+                    content: 'What happens in this video?',
+                    timestamp: new Date(0),
+                    resolvedMedia: [{ type: 'video', mediaId: 'vid_42', mimeType: 'video/mp4', url: '' }],
+                }],
+                signal: ac.signal,
+                ...(stream ? { onStreamDelta: (d) => deltas.push({ type: d.type, content: d.content }) } : {}),
+            });
+
+            expect(requests).toHaveLength(3);
+            expect(getMetadata).toHaveBeenCalledTimes(1);
+            expect(readVideo).toHaveBeenCalledTimes(2);
+            expect(readVideo).toHaveBeenNthCalledWith(1, {
+                video_id: 'vid_42',
+                start_seconds: 0,
+                end_seconds: 5,
+                modalities: ['frames', 'audio'],
+                frames: { fps: 1, max_frames: 5 },
+                compression: 0.05,
+            }, ac.signal);
+
+            // Round 2 input carries round 1 output + video_metadata_call_output (no status, uses source_fps)
+            expect(requests[1]!.input.slice(-2)).toEqual([
+                metaCall,
+                {
+                    type: 'video_metadata_call_output',
+                    call_id: 'call_meta_1',
+                    execution: 'client',
+                    output: { duration_seconds: 12, width: 1920, height: 1080, source_fps: 30, has_audio: true },
+                },
+            ]);
+            expect(requests[1]!.input.at(-1)).not.toHaveProperty('status');
+
+            // Round 3 input carries round 2 outputs + parallel video_read_call_output (status: 'completed')
+            expect(requests[2]!.input.slice(-2)).toEqual([
+                {
+                    type: 'video_read_call_output',
+                    call_id: 'call_read_1',
+                    execution: 'client',
+                    status: 'completed',
+                    output: {
+                        frames: [{ timestamp_seconds: 0, image_url: 'data:image/jpeg;base64,Zm9v' }],
+                        audio: { start_seconds: 0, audio_url: 'data:audio/wav;base64,YmFy' },
+                    },
+                },
+                {
+                    type: 'video_read_call_output',
+                    call_id: 'call_read_2',
+                    execution: 'client',
+                    status: 'completed',
+                    output: {
+                        frames: [{ timestamp_seconds: 5, image_url: 'data:image/jpeg;base64,YmF6' }],
+                    },
+                },
+            ]);
+
+            expect(result.content).toBe('The video shows a cat.');
+            expect(result.stopReason).toBe('end_turn');
+            expect(result.usage).toEqual({
+                promptTokens: 800,
+                contextTokens: 500,
+                completionTokens: 90,
+                cachedTokens: 270,
+                cacheCreationTokens: 20,
+                reasoningTokens: 35,
+            });
+            // reasoningDetails contains ONLY the last round's replayable items, never video_*_call
+            expect(result.reasoningDetails).toEqual([finalReasoning, finalMessage]);
+            if (stream) {
+                expect(deltas.filter(d => d.type === 'text')).toEqual([{ type: 'text', content: 'The video shows a cat.' }]);
+            }
+        });
+
+        it('throws when maxRoundTrips is exceeded', async () => {
+            let callIndex = 0;
+            vi.stubGlobal('fetch', vi.fn(async () => {
+                callIndex++;
+                return Response.json({
+                    id: `r_${callIndex}`,
+                    status: 'completed',
+                    output: [{
+                        id: `vrc_${callIndex}`,
+                        type: 'video_read_call',
+                        call_id: `call_${callIndex}`,
+                        execution: 'client',
+                        video_id: 'vid_1',
+                        start_seconds: callIndex,
+                        end_seconds: callIndex + 1,
+                    }],
+                });
+            }));
+
+            const readVideo = vi.fn(async () => ({ frames: [{ timestamp_seconds: 1, image_url: 'data:image/jpeg;base64,AA==' }] }));
+            const client = new ResponsesClient({
+                apiKey: 'test',
+                model: 'gpt-5.6',
+                videoRead: {
+                    getMetadata: async () => ({ duration_seconds: 10, width: 640, height: 360, source_fps: 24, has_audio: false }),
+                    readVideo,
+                    maxRoundTrips: 1,
+                },
+            });
+            await expect(client.chat({ messages: canonicalFixture([{ role: 'user', content: 'Analyze' }]) }))
+                .rejects.toThrow('ResponsesClient exceeded maximum video_read round trips (1)');
+            expect(readVideo).toHaveBeenCalledTimes(1);
+            expect(callIndex).toBe(2);
+        });
+
+        it('returns readVideo non-abort error as string output, propagates getMetadata errors, and rethrows on abort', async () => {
+            const requests: Array<Record<string, any>> = [];
+            vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+                requests.push(JSON.parse(init.body as string));
+                if (requests.length === 1) {
+                    return Response.json({
+                        id: 'r1',
+                        status: 'completed',
+                        output: [{ type: 'video_read_call', call_id: 'call_r1', execution: 'client', video_id: 'vid_1', start_seconds: 0, end_seconds: 5 }],
+                    });
+                }
+                return Response.json({
+                    id: 'r2',
+                    status: 'completed',
+                    output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Segment unavailable.' }] }],
+                });
+            }));
+
+            const client = new ResponsesClient({
+                apiKey: 'test',
+                model: 'gpt-5.6',
+                videoRead: {
+                    getMetadata: async () => { throw new Error('video not found'); },
+                    readVideo: async () => { throw new Error('segment decode failed'); },
+                },
+            });
+            const res = await client.chat({ messages: canonicalFixture([{ role: 'user', content: 'Check video' }]) });
+            expect(res.content).toBe('Segment unavailable.');
+            expect(requests[1]!.input.at(-1)).toEqual({
+                type: 'video_read_call_output',
+                call_id: 'call_r1',
+                execution: 'client',
+                status: 'completed',
+                output: 'segment decode failed',
+            });
+
+            const metaFetch = vi.fn(async () => Response.json({
+                id: 'r_meta_err',
+                status: 'completed',
+                output: [{ type: 'video_metadata_call', call_id: 'call_m1', execution: 'client', video_id: 'missing_vid' }],
+            }));
+            vi.stubGlobal('fetch', metaFetch);
+            await expect(client.chat({ messages: canonicalFixture([{ role: 'user', content: 'Check' }]) }))
+                .rejects.toThrow('video not found');
+            expect(metaFetch).toHaveBeenCalledTimes(1);
+
+            const ac = new AbortController();
+            const abortFetch = vi.fn(async () => Response.json({
+                id: 'r_abort',
+                status: 'completed',
+                output: [{ type: 'video_read_call', call_id: 'call_r2', execution: 'client', video_id: 'vid_1', start_seconds: 0, end_seconds: 5 }],
+            }));
+            vi.stubGlobal('fetch', abortFetch);
+            const abortClient = new ResponsesClient({
+                apiKey: 'test',
+                model: 'gpt-5.6',
+                videoRead: {
+                    getMetadata: async () => ({ duration_seconds: 10, width: 640, height: 360, source_fps: 24, has_audio: false }),
+                    readVideo: async () => {
+                        ac.abort(new Error('cancelled'));
+                        throw ac.signal.reason;
+                    },
+                },
+            });
+            await expect(abortClient.chat({ messages: canonicalFixture([{ role: 'user', content: 'Check' }]), signal: ac.signal }))
+                .rejects.toThrow('cancelled');
+            expect(abortFetch).toHaveBeenCalledTimes(1);
+        });
+    });
 });

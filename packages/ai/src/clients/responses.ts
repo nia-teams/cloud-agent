@@ -27,7 +27,7 @@ export type ResponsesInputContentPart = {
     type: 'input_audio';
     audio_url: string;
 };
-type ResponsesVideoPart = { type: 'input_video'; video_url: string };
+type ResponsesVideoPart = { type: 'input_video'; video_url: string } | { type: 'input_video_reference'; execution: 'client'; video_id: string };
 export interface ResponsesMessageInput {
     type?: 'message';
     id?: string;
@@ -58,7 +58,15 @@ export interface ResponsesReasoningItem {
     }>;
 }
 export type ResponsesInputItem = ResponsesMessageInput | ResponsesFunctionCallInput | ResponsesFunctionCallOutput | ResponsesReasoningItem | Record<string, unknown>;
-function mediaBlock(part: ResolvedMediaPart): ResponsesInputContentPart | ResponsesVideoPart {
+function mediaBlock(part: ResolvedMediaPart, hasVideoRead: boolean): ResponsesInputContentPart | ResponsesVideoPart {
+    if (part.type === 'video' && part.mediaId) {
+        if (hasVideoRead) {
+            return { type: 'input_video_reference', execution: 'client', video_id: part.mediaId };
+        }
+        if (!part.url) {
+            throw new Error('ResponsesClient requires videoRead handler for reference video media');
+        }
+    }
     const source = parseMediaUrl(part.url);
     switch (part.type) {
         case 'image': return { type: 'input_image', image_url: part.url };
@@ -130,6 +138,22 @@ function parseResponsesUsage(usage: ResponsesUsage | undefined): LLMChatResponse
         reasoningTokens: usage.output_tokens_details?.reasoning_tokens,
     };
 }
+function mergeResponsesUsage(acc: LLMChatResponse['usage'], next: LLMChatResponse['usage']): LLMChatResponse['usage'] {
+    if (!next) return acc;
+    if (!acc) return next;
+    const sum = (a?: number, b?: number) => typeof a === 'number' || typeof b === 'number' ? (a ?? 0) + (b ?? 0) : undefined;
+    const cachedTokens = sum(acc.cachedTokens, next.cachedTokens);
+    const cacheCreationTokens = sum(acc.cacheCreationTokens, next.cacheCreationTokens);
+    const reasoningTokens = sum(acc.reasoningTokens, next.reasoningTokens);
+    return {
+        promptTokens: acc.promptTokens + next.promptTokens,
+        contextTokens: next.contextTokens ?? next.promptTokens,
+        completionTokens: acc.completionTokens + next.completionTokens,
+        ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+        ...(cacheCreationTokens !== undefined ? { cacheCreationTokens } : {}),
+        ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+    };
+}
 interface ResponsesResponse {
     id: string;
     status: string;
@@ -173,6 +197,36 @@ export interface ResponsesWebSearchConfig {
     searchContextSize?: 'low' | 'medium' | 'high';
     includeSources?: boolean;
 }
+export interface VideoMetadataOutput {
+    duration_seconds: number;
+    width: number;
+    height: number;
+    source_fps: number;
+    has_audio: boolean;
+}
+export interface VideoReadCallParams {
+    video_id: string;
+    start_seconds: number;
+    end_seconds: number;
+    modalities?: string[];
+    frames?: { fps?: number; max_frames?: number; [k: string]: unknown } | number;
+    compression?: number | string;
+}
+export type VideoReadOutput = {
+    frames?: Array<{ timestamp_seconds: number; image_url: string }>;
+    audio?: { start_seconds: number; audio_url: string };
+} | string;
+export interface ResponsesVideoReadHandler {
+    getMetadata(videoId: string, signal?: AbortSignal): Promise<VideoMetadataOutput>;
+    readVideo(params: VideoReadCallParams, signal?: AbortSignal): Promise<VideoReadOutput>;
+    maxRoundTrips?: number;
+}
+interface ResponsesRoundResult {
+    response: LLMChatResponse;
+    orderedOutputItems: ResponsesOutputItem[];
+    upstreamMeta: UpstreamRequestMeta;
+    firstMalformed?: { id: string; name: string; raw: string };
+}
 export interface ResponsesClientOptions {
     logger?: Logger;
     apiKey: string;
@@ -185,6 +239,7 @@ export interface ResponsesClientOptions {
     extraHeaders?: Record<string, string>;
     promptCacheKey?: string;
     webSearch?: boolean | ResponsesWebSearchConfig;
+    videoRead?: ResponsesVideoReadHandler;
     defaults?: ChatDefaults;
 }
 const VALID_CONFIGURATION_UPDATE_EFFORTS = Object.freeze([
@@ -338,12 +393,14 @@ export class ResponsesClient implements ILLMClient {
     private defaults: ChatDefaults;
     private readonly promptCacheKey?: string;
     private readonly webSearch?: boolean | ResponsesWebSearchConfig;
+    private readonly videoRead?: ResponsesVideoReadHandler;
     private readonly log: Logger;
     constructor(options: ResponsesClientOptions) {
         this.log = scopeLogger(options.logger, 'responses');
         this.apiKey = options.apiKey;
         this.promptCacheKey = options.promptCacheKey?.trim() || undefined;
         this.webSearch = options.webSearch;
+        this.videoRead = options.videoRead;
         this.model = options.model;
         this.baseURL = (options.baseURL || 'https://api.openai.com/v1').replace(/\/+$/, '');
         this.providerName = options.providerName || 'responses';
@@ -445,9 +502,13 @@ export class ResponsesClient implements ILLMClient {
             strict: false,
         })) ?? [];
         const webSearchTool = this.buildWebSearchTool();
+        const videoReadTool = this.videoRead
+            ? { type: 'video_read' as const, execution: 'client' as const }
+            : undefined;
         const responsesTools: Record<string, unknown>[] = [
             ...functionTools,
             ...(webSearchTool ? [webSearchTool] : []),
+            ...(videoReadTool ? [videoReadTool] : []),
         ];
         const thinkingEnabled = enableThinking !== false && this.supportsThinking && effort !== 'none';
         const reasoning = thinkingEnabled
@@ -476,12 +537,59 @@ export class ResponsesClient implements ILLMClient {
             body.tools = responsesTools;
             body.tool_choice = request.toolChoice === 'none' ? 'none' : 'auto';
         }
-        if (onStreamDelta) {
-            return withStreamTransport(signal, transport => this.chatStreaming(body, onStreamDelta, transport, signal));
+        const maxRoundTrips = this.videoRead?.maxRoundTrips ?? 6;
+        let roundTrip = 0;
+        let accumulatedUsage: LLMChatResponse['usage'];
+        while (true) {
+            const round = onStreamDelta
+                ? await withStreamTransport(signal, transport => this.chatStreamingOnce(body, onStreamDelta, transport, signal))
+                : await this.chatNonStreamingOnce(body, signal);
+            accumulatedUsage = mergeResponsesUsage(accumulatedUsage, round.response.usage);
+            const videoCalls = this.videoRead
+                ? round.orderedOutputItems.filter((item): item is Record<string, unknown> =>
+                    !!item && typeof item === 'object' && !Array.isArray(item) &&
+                    ((item as Record<string, unknown>).type === 'video_metadata_call' || (item as Record<string, unknown>).type === 'video_read_call') &&
+                    typeof (item as Record<string, unknown>).call_id === 'string' &&
+                    ((item as Record<string, unknown>).call_id as string).length > 0)
+                : [];
+            if (videoCalls.length === 0) {
+                const finalResponse: LLMChatResponse = { ...round.response, usage: accumulatedUsage };
+                if (round.firstMalformed) {
+                    throw new MalformedToolArgumentsError(round.firstMalformed.id, round.firstMalformed.name, round.firstMalformed.raw, round.upstreamMeta, finalResponse);
+                }
+                return finalResponse;
+            }
+            if (roundTrip >= maxRoundTrips) {
+                throw new Error(`[@nia-teams/ai] ResponsesClient exceeded maximum video_read round trips (${maxRoundTrips})`);
+            }
+            roundTrip++;
+            const outputs = await Promise.all(videoCalls.map(async (call): Promise<Record<string, unknown>> => {
+                const call_id = call.call_id as string;
+                const video_id = typeof call.video_id === 'string' ? call.video_id : '';
+                if (call.type === 'video_metadata_call') {
+                    return { type: 'video_metadata_call_output', call_id, execution: 'client', output: await this.videoRead!.getMetadata(video_id, signal) };
+                }
+                try {
+                    const output = await this.videoRead!.readVideo({
+                        video_id,
+                        start_seconds: typeof call.start_seconds === 'number' ? call.start_seconds : 0,
+                        end_seconds: typeof call.end_seconds === 'number' ? call.end_seconds : 0,
+                        ...(Array.isArray(call.modalities) ? { modalities: call.modalities as string[] } : {}),
+                        ...(call.frames !== undefined ? { frames: call.frames as VideoReadCallParams['frames'] } : {}),
+                        ...(call.compression !== undefined ? { compression: call.compression as VideoReadCallParams['compression'] } : {}),
+                    }, signal);
+                    return { type: 'video_read_call_output', call_id, execution: 'client', status: 'completed', output };
+                }
+                catch (err) {
+                    if (signal?.aborted) throw err;
+                    return { type: 'video_read_call_output', call_id, execution: 'client', status: 'completed', output: err instanceof Error ? err.message : String(err) };
+                }
+            }));
+            signal?.throwIfAborted();
+            input.push(...(round.orderedOutputItems as ResponsesInputItem[]), ...outputs);
         }
-        return this.chatNonStreaming(body, signal);
     }
-    private async chatNonStreaming(body: Record<string, unknown>, signal?: AbortSignal): Promise<LLMChatResponse> {
+    private async chatNonStreamingOnce(body: Record<string, unknown>, signal?: AbortSignal): Promise<ResponsesRoundResult> {
         const response = await this.postResponses(body, signal, false);
         const upstreamRequestId = ResponsesClient.extractUpstreamRequestId(response);
         const data = (await response.json()) as ResponsesResponse;
@@ -491,7 +599,7 @@ export class ResponsesClient implements ILLMClient {
             upstreamCompletionId: data.id || null,
         });
     }
-    private async chatStreaming(body: Record<string, unknown>, onStreamDelta: (delta: StreamDelta) => void, transport: AbortController, signal?: AbortSignal): Promise<LLMChatResponse> {
+    private async chatStreamingOnce(body: Record<string, unknown>, onStreamDelta: (delta: StreamDelta) => void, transport: AbortController, signal?: AbortSignal): Promise<ResponsesRoundResult> {
         const response = await this.postResponses({ ...body, stream: true }, transport.signal, true);
         const upstreamRequestId = ResponsesClient.extractUpstreamRequestId(response);
         const sseController = new AbortController();
@@ -930,10 +1038,12 @@ export class ResponsesClient implements ILLMClient {
             upstreamRequestId: upstreamMeta.upstreamRequestId,
             upstreamCompletionId: upstreamMeta.upstreamCompletionId,
         };
-        if (firstMalformed) {
-            throw new MalformedToolArgumentsError(firstMalformed.id, firstMalformed.name, firstMalformed.raw, upstreamMeta, assembledResponse);
-        }
-        return assembledResponse;
+        return {
+            response: assembledResponse,
+            orderedOutputItems,
+            upstreamMeta,
+            firstMalformed,
+        };
     }
     private static validateOrRepairToolArguments(callId: string, name: string, rawArgs: string): {
         arguments: string;
@@ -1027,7 +1137,7 @@ export class ResponsesClient implements ILLMClient {
                     role: 'user',
                     content: msg.resolvedMedia?.length ? [
                         ...(typeof content === 'string' ? (content ? [{ type: 'input_text' as const, text: content }] : []) : content),
-                        ...msg.resolvedMedia.map(mediaBlock),
+                        ...msg.resolvedMedia.map((part) => mediaBlock(part, Boolean(this.videoRead))),
                     ] : content,
                 });
             }
@@ -1153,8 +1263,8 @@ export class ResponsesClient implements ILLMClient {
                 const inline: ResponsesInputContentPart[] = [];
                 const video: ResponsesVideoPart[] = [];
                 for (const part of msg.resolvedMedia ?? []) {
-                    const block = mediaBlock(part);
-                    if (block.type === 'input_video')
+                    const block = mediaBlock(part, Boolean(this.videoRead));
+                    if (block.type === 'input_video' || block.type === 'input_video_reference')
                         video.push(block);
                     else
                         inline.push(block);
@@ -1172,7 +1282,7 @@ export class ResponsesClient implements ILLMClient {
         flushVideos();
         return result;
     }
-    private parseResponse(response: ResponsesResponse, upstreamMeta: UpstreamRequestMeta = { upstreamRequestId: null, upstreamCompletionId: null }): LLMChatResponse {
+    private parseResponse(response: ResponsesResponse, upstreamMeta: UpstreamRequestMeta = { upstreamRequestId: null, upstreamCompletionId: null }): ResponsesRoundResult {
         if (response.error && typeof response.error === 'object') {
             const code = response.error.code ?? 'unknown';
             const message = typeof response.error.message === 'string'
@@ -1297,9 +1407,11 @@ export class ResponsesClient implements ILLMClient {
             upstreamRequestId: upstreamMeta.upstreamRequestId,
             upstreamCompletionId: upstreamMeta.upstreamCompletionId,
         };
-        if (firstMalformed) {
-            throw new MalformedToolArgumentsError(firstMalformed.id, firstMalformed.name, firstMalformed.raw, upstreamMeta, assembledResponse);
-        }
-        return assembledResponse;
+        return {
+            response: assembledResponse,
+            orderedOutputItems: outputItems,
+            upstreamMeta,
+            firstMalformed,
+        };
     }
 }

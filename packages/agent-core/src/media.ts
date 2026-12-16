@@ -20,7 +20,9 @@ export async function storeToolMedia(store: MediaStore, input: StoreMediaInput, 
     const transport = currentMediaInput()?.[type];
     if (!transport)
         throw new Error(`The current model does not support ${type} media.`);
-    if (transport === 'base64') {
+    if (transport === 'reference' && type !== 'video')
+        throw new Error(`Reference transport is only supported for video media, not ${type}.`);
+    if (transport === 'base64' || transport === 'reference') {
         if (!bytes)
             throw new Error(`The current model requires bytes for ${type} media.`);
         if (sizeBytes > DEFAULT_MAX_REQUEST_MEDIA_BYTES || bytes.byteLength > DEFAULT_MAX_REQUEST_MEDIA_BYTES)
@@ -71,6 +73,18 @@ export async function resolveRequestMedia(messages: AgentMessage[], store: Media
             try {
                 if (!store) {
                     unavailable = 'no media store is configured';
+                }
+                else if (transport === 'reference') {
+                    if (type !== 'video') {
+                        unavailable = 'reference transport is only supported for video media';
+                    }
+                    else if (typeof mediaId !== 'string' || mediaId.trim().length === 0) {
+                        unavailable = 'video reference mediaId is missing';
+                    }
+                    else {
+                        resolvedMedia.push({ type, mediaId, mimeType, url: '' });
+                        continue;
+                    }
                 }
                 else if (transport === 'url') {
                     const url = await store.getPublicUrl(mediaId);

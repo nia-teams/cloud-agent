@@ -299,4 +299,52 @@ describe('native tool media', () => {
         expect(await mediaStore.getPublicUrl(third)).toBe(imageUrl);
         expect(await mediaStore.getBase64(third)).toBe('aGVsbG8=');
     });
+    it('supports reference transport without calling getPublicUrl or getBase64 and without charging base64 budget', async () => {
+        const mediaStore = new InMemoryMediaStore();
+        const put = vi.spyOn(mediaStore, 'put');
+        const getBase64 = vi.spyOn(mediaStore, 'getBase64');
+        const getUrl = vi.spyOn(mediaStore, 'getPublicUrl');
+        const largeVideoBytes = Buffer.alloc(15 * MiB);
+        const largeImageBytes = Buffer.alloc(15 * MiB);
+        const { persisted, outbound } = await runRead(
+            storeMedia({ ...video, bytes: largeVideoBytes }, { ...image, bytes: largeImageBytes }),
+            { mediaStore, mediaInput: { video: 'reference', image: 'base64' } },
+        );
+        const [videoRef, imageRef] = persisted.media!;
+        expect(put).toHaveBeenCalledTimes(2);
+        expect(getUrl).not.toHaveBeenCalled();
+        expect(getBase64.mock.calls).toEqual([[imageRef.mediaId]]);
+        expect(outbound.resolvedMedia).toEqual([
+            { ...video, mediaId: videoRef.mediaId, url: '' },
+            { ...image, url: `data:image/png;base64,${largeImageBytes.toString('base64')}` },
+        ]);
+    });
+    it.each([
+        { label: 'missing bytes for reference transport', input: { ...video, publicUrl: videoUrl }, mediaInput: { video: 'reference' } as MediaInputConfig, error: 'requires bytes for video media' },
+        { label: 'oversized reference input', input: { ...video, bytes: Buffer.alloc(20 * MiB + 1) }, mediaInput: { video: 'reference' } as MediaInputConfig, error: 'exceeded the 20 MiB request media budget' },
+        { label: 'non-video modality for reference transport', input: { ...image, bytes: Buffer.from('img') }, mediaInput: { image: 'reference' } as MediaInputConfig, error: 'Reference transport is only supported for video media, not image.' },
+    ])('validates reference transport on storeToolMedia: $label', async ({ input, mediaInput, error }) => {
+        const mediaStore = new InMemoryMediaStore();
+        const put = vi.spyOn(mediaStore, 'put');
+        const { persisted } = await runRead(storeMedia(input), { mediaStore, mediaInput });
+        expect(persisted.isError).toBe(true);
+        expect(persisted.content).toContain(error);
+        expect(put).not.toHaveBeenCalled();
+    });
+    it('degrades reference transport in resolveRequestMedia for non-video modality or blank mediaId', async () => {
+        const mediaStore = new InMemoryMediaStore();
+        const { outbound } = await runRead(
+            read(async () => ({
+                content: 'text',
+                media: [
+                    { ...image, mediaId: 'img_1', sizeBytes: 10 },
+                    { ...video, mediaId: '   ', sizeBytes: 10 },
+                ],
+            })),
+            { mediaStore, mediaInput: { image: 'reference', video: 'reference' } },
+        );
+        expect(outbound.resolvedMedia).toBeUndefined();
+        expect(outbound.content).toContain('reference transport is only supported for video media');
+        expect(outbound.content).toContain('video reference mediaId is missing');
+    });
 });

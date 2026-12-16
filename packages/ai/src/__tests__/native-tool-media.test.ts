@@ -191,6 +191,47 @@ describe('native tool-result wire serialization', () => {
             { type: 'message', role: 'user', content: [{ type: 'input_video', video_url: uris.video[0] }] },
         ]);
     });
+    it('serializes Responses reference video parts as input_video_reference via pendingVideos and inline events when videoRead is configured', async () => {
+        const { bodies } = capture({ id: 'response', status: 'completed', output: [] });
+        const refA: ResolvedMediaPart = { type: 'video', mediaId: 'vid_a', mimeType: 'video/mp4', url: '' };
+        const refB: ResolvedMediaPart = { type: 'video', mediaId: 'vid_b', mimeType: 'video/mp4', url: '' };
+        const messages = batch([refA], [{ type: 'image', url: uris.image[0] }, refB]);
+        messages[3] = { type: 'event', eventType: 'user', content: 'Watch', timestamp, resolvedMedia: [refA] };
+        const videoRead = {
+            getMetadata: async () => ({ duration_seconds: 10, width: 1280, height: 720, source_fps: 30, has_audio: true }),
+            readVideo: async () => ({}),
+        };
+        await new ResponsesClient({ ...options, videoRead }).chat({ messages });
+        expect(bodies[0].input.slice(2)).toEqual([
+            { type: 'function_call_output', call_id: 'a', output: 'Result a' },
+            { type: 'function_call_output', call_id: 'b', output: [
+                { type: 'input_text', text: 'Result b' },
+                { type: 'input_image', image_url: uris.image[0] },
+            ] },
+            { type: 'message', role: 'user', content: [{ type: 'input_video_reference', execution: 'client', video_id: 'vid_a' }] },
+            { type: 'message', role: 'user', content: [{ type: 'input_video_reference', execution: 'client', video_id: 'vid_b' }] },
+            { type: 'message', role: 'user', content: [
+                { type: 'input_text', text: 'Watch' },
+                { type: 'input_video_reference', execution: 'client', video_id: 'vid_a' },
+            ] },
+        ]);
+    });
+    it('throws for reference-only video when videoRead is not configured and falls back to input_video when url is present', async () => {
+        const { fetch } = capture({});
+        const refOnly: ResolvedMediaPart = { type: 'video', mediaId: 'vid_a', mimeType: 'video/mp4', url: '' };
+        await expect(new ResponsesClient(options).chat({ messages: batch([refOnly], []) }))
+            .rejects.toThrow('ResponsesClient requires videoRead handler for reference video media');
+        expect(fetch).not.toHaveBeenCalled();
+
+        const { bodies } = capture({ id: 'response', status: 'completed', output: [] });
+        const refWithUrl: ResolvedMediaPart = { type: 'video', mediaId: 'vid_a', mimeType: 'video/mp4', url: uris.video[0] };
+        await new ResponsesClient(options).chat({ messages: batch([refWithUrl], []) });
+        expect(bodies[0].input.slice(2, 5)).toEqual([
+            { type: 'function_call_output', call_id: 'a', output: 'Result a' },
+            { type: 'function_call_output', call_id: 'b', output: 'Result b' },
+            { type: 'message', role: 'user', content: [{ type: 'input_video', video_url: uris.video[0] }] },
+        ]);
+    });
     it('places a single Anthropic tool PDF beside its tool result without changing the text content', async () => {
         const { bodies } = capture({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: {} });
         const messages: OutboundAgentMessage[] = [

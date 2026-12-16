@@ -9,7 +9,7 @@ export type AiPostContext = string | {
     message?: string;
 };
 export type MediaModality = 'image' | 'audio' | 'video' | 'pdf';
-export type MediaTransport = 'base64' | 'url';
+export type MediaTransport = 'base64' | 'url' | 'reference';
 export type MediaInputConfig = Partial<Record<MediaModality, MediaTransport>>;
 export interface MediaRef {
     type: MediaModality;
@@ -19,8 +19,10 @@ export interface MediaRef {
 }
 export interface ResolvedMediaPart {
     type: MediaModality;
-    /** An HTTPS URL or a base64 data URI. */
+    /** An HTTPS URL, a base64 data URI, or empty string when using reference transport. */
     url: string;
+    /** Stable media identifier when using reference transport. */
+    mediaId?: string;
     mimeType?: string;
 }
 export interface ToolExecutionResult {
