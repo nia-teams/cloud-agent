@@ -173,7 +173,7 @@ function isGemini4OrNewerModel(model: string): boolean {
 function isGemini3OrNewerModel(model: string): boolean {
     return /(?:^|\/)gemini-(?:[3-9]|\d{2,})(?:\.|-|$)/i.test(model);
 }
-function mapEffortToThinkingLevel(effort: Exclude<ReasoningEffort, 'none'>, model: string): GeminiThinkingLevel {
+function mapEffortToThinkingLevel(effort: Exclude<ReasoningEffort, 'none' | 'disabled'>, model: string): GeminiThinkingLevel {
     switch (effort) {
         case 'low': return 'LOW';
         case 'medium': return 'MEDIUM';
@@ -184,7 +184,7 @@ function mapEffortToThinkingLevel(effort: Exclude<ReasoningEffort, 'none'>, mode
     }
 }
 function buildThinkingConfig(model: string, enableThinking: boolean | undefined, thinkingBudget: number | undefined, effort: ReasoningEffort | undefined): Record<string, unknown> | undefined {
-    const shouldThink = effort !== 'none' && (enableThinking === true || (enableThinking !== false && effort !== undefined));
+    const shouldThink = effort !== 'none' && effort !== 'disabled' && (enableThinking === true || (enableThinking !== false && effort !== undefined));
     if (!shouldThink) {
         return undefined;
     }

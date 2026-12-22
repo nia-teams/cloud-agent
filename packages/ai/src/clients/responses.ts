@@ -202,6 +202,7 @@ export interface ResponsesClientOptions {
 }
 const VALID_CONFIGURATION_UPDATE_EFFORTS = Object.freeze([
     'none',
+    'disabled',
     'minimal',
     'low',
     'medium',
@@ -529,13 +530,13 @@ export class ResponsesClient implements ILLMClient {
             ...(webSearchTool ? [webSearchTool] : []),
             ...(videoReadTool ? [videoReadTool] : []),
         ];
-        const thinkingEnabled = enableThinking !== false && this.supportsThinking && effort !== 'none';
+        const thinkingEnabled = enableThinking !== false && this.supportsThinking && effort !== 'none' && effort !== 'disabled';
         const reasoning = thinkingEnabled
             ? {
-                effort: (effort ?? 'medium') as Exclude<typeof effort, 'none' | undefined>,
+                effort: (effort ?? 'medium') as Exclude<typeof effort, 'none' | 'disabled' | undefined>,
             }
-            : effort === 'none'
-                ? { effort: 'none' as const }
+            : effort === 'none' || effort === 'disabled'
+                ? { effort }
                 : undefined;
         const include: string[] = ['reasoning.encrypted_content'];
         if (this.webSearch && typeof this.webSearch === 'object' && this.webSearch.includeSources) {

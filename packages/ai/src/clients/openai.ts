@@ -396,7 +396,9 @@ export class OpenAIClient implements ILLMClient {
         const thinkingBudget = request.thinkingBudget ?? this.defaults.thinkingBudget;
         const thinkingType = request.thinkingType ?? this.defaults.thinkingType;
         const maxTokens = request.maxTokens ?? this.defaults.maxOutputTokens;
-        const effort = request.effort ?? this.defaults.effort;
+        const rawEffort = request.effort ?? this.defaults.effort;
+        const effortDisablesThinking = rawEffort === 'none' || rawEffort === 'disabled';
+        const effort = rawEffort === 'disabled' ? undefined : rawEffort;
         const openaiMessages: OpenAIMessageParam[] = [];
         if (systemPrompt) {
             openaiMessages.push({ role: 'system', content: systemPrompt });
@@ -425,7 +427,7 @@ export class OpenAIClient implements ILLMClient {
             params.tool_choice = request.toolChoice === 'none' ? 'none' : 'auto';
         }
         if (this.reasoningFormat === 'reasoning_object') {
-            if (enableThinking === false)
+            if (enableThinking === false || rawEffort === 'disabled')
                 params.reasoning = { enabled: false };
             else if (effort !== undefined)
                 params.reasoning = { effort };
@@ -433,7 +435,7 @@ export class OpenAIClient implements ILLMClient {
                 params.reasoning = { enabled: true };
         }
         else if (this.reasoningFormat === 'thinking_object') {
-            if (enableThinking === false || effort === 'none') {
+            if (enableThinking === false || effortDisablesThinking) {
                 if (!this.omitDisabledThinking)
                     params.thinking = { type: 'disabled' };
                 else if (this.supportsReasoningEffort && effort !== undefined)
@@ -460,8 +462,8 @@ export class OpenAIClient implements ILLMClient {
             if (this.supportsReasoningEffort && effort !== undefined)
                 params.reasoning_effort = effort;
             if (this.reasoningFormat === 'chat_template_kwargs')
-                params.chat_template_kwargs = { enable_thinking: effort !== 'none' && thinkingEnabled };
-            else if (this.reasoningFormat === 'thinking_budget' && effort !== 'none' && thinkingEnabled && thinkingBudget !== undefined)
+                params.chat_template_kwargs = { enable_thinking: !effortDisablesThinking && thinkingEnabled };
+            else if (this.reasoningFormat === 'thinking_budget' && !effortDisablesThinking && thinkingEnabled && thinkingBudget !== undefined)
                 params.thinking_budget = thinkingBudget;
         }
         if (onStreamDelta) {

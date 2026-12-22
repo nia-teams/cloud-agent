@@ -144,10 +144,13 @@ describe('GeminiClient thinkingConfig', () => {
 
     it.each([
         { enableThinking: false, effort: 'none' as ReasoningEffort },
+        { enableThinking: false, effort: 'disabled' as ReasoningEffort },
         { enableThinking: false, effort: undefined },
         { enableThinking: false, effort: 'high' as ReasoningEffort },
         { enableThinking: true, effort: 'none' as ReasoningEffort },
+        { enableThinking: true, effort: 'disabled' as ReasoningEffort },
         { enableThinking: undefined, effort: 'none' as ReasoningEffort },
+        { enableThinking: undefined, effort: 'disabled' as ReasoningEffort },
         { enableThinking: undefined, effort: undefined },
     ])('omits thinkingConfig when disabled (enableThinking=$enableThinking, effort=$effort)', async ({ enableThinking, effort }) => {
         const bodies: Record<string, unknown>[] = [];

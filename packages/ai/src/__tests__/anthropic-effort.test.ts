@@ -65,4 +65,13 @@ describe('AnthropicClient · output_config.effort passthrough', () => {
         await client.chat({ messages: canonicalFixture(baseMsg), systemPrompt: 's' });
         expect((captured[0] as unknown as Record<string, unknown>).output_config).toBeUndefined();
     });
+    it('does not forward Responses-only effort disabled to Anthropic output_config', async () => {
+        const { client: fromDefaults, captured: capturedDefaults } = makeClientWithCapture({ effort: 'disabled' });
+        await fromDefaults.chat({ messages: canonicalFixture(baseMsg), systemPrompt: 's' });
+        expect((capturedDefaults[0] as unknown as Record<string, unknown>).output_config).toBeUndefined();
+
+        const { client: fromRequest, captured: capturedRequest } = makeClientWithCapture({ effort: 'high' });
+        await fromRequest.chat({ messages: canonicalFixture(baseMsg), systemPrompt: 's', effort: 'disabled' });
+        expect((capturedRequest[0] as unknown as Record<string, unknown>).output_config).toBeUndefined();
+    });
 });

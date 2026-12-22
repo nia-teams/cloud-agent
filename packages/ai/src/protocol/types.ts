@@ -119,7 +119,7 @@ export interface StreamDelta {
     toolName?: string;
     partialJson?: string;
 }
-export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type ReasoningEffort = 'none' | 'disabled' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export interface LLMChatRequest<TMessage = OutboundAgentMessage> {
     messages: TMessage[];
     tools?: ToolDefinition[];

@@ -663,6 +663,68 @@ describe('ResponsesClient (/v1/responses)', () => {
             { type: 'function_call', call_id: 'call_3', name: 'send_message', arguments: '{"content":"checking"}', status: 'completed' },
             { type: 'function_call_output', call_id: 'call_3', output: 'published' },
         ]);
+        await client.chat({
+            messages: canonicalFixture([
+                { role: 'user', content: 'check' },
+                {
+                    role: 'assistant',
+                    content: null,
+                    tool_calls: [{ id: 'call_4', type: 'function', function: { name: 'send_message', arguments: '{"content":"checking"}' } }],
+                    reasoning_details: [
+                        { type: 'configuration_update', reasoning: { effort: 'disabled' } },
+                    ],
+                } as any,
+                { role: 'tool', tool_call_id: 'call_4', content: 'published' },
+            ]),
+        });
+        expect(requests[3]!.input).toEqual([
+            { type: 'message', role: 'user', content: 'check' },
+            { type: 'function_call', call_id: 'call_4', name: 'send_message', arguments: '{"content":"checking"}', status: 'completed' },
+            { type: 'configuration_update', reasoning: { effort: 'disabled' } },
+            { type: 'function_call_output', call_id: 'call_4', output: 'published' },
+        ]);
+    });
+    it('sends reasoning.effort="disabled" without degrading to medium or omitting it', async () => {
+        const requests: Array<Record<string, any>> = [];
+        vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+            requests.push(JSON.parse(String(init.body)));
+            return new Response(JSON.stringify({
+                id: 'resp_disabled',
+                status: 'completed',
+                output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
+                usage: { input_tokens: 5, output_tokens: 2 },
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }));
+        const defaultDisabled = new ResponsesClient({
+            apiKey: 'sk-test',
+            baseURL: 'https://llmapi.example/v1',
+            model: 'gpt-6.3-astra',
+            defaults: { enableThinking: true, effort: 'disabled' },
+        });
+        await defaultDisabled.chat({ messages: canonicalFixture([{ role: 'user', content: 'hi' }]) });
+        expect(requests[0]!.reasoning).toEqual({ effort: 'disabled' });
+
+        const perCallDisabled = new ResponsesClient({
+            apiKey: 'sk-test',
+            baseURL: 'https://llmapi.example/v1',
+            model: 'gpt-6.3-astra',
+            supportsThinking: true,
+            defaults: { enableThinking: true, effort: 'high' },
+        });
+        await perCallDisabled.chat({ messages: canonicalFixture([{ role: 'user', content: 'hi' }]), effort: 'disabled' });
+        expect(requests[1]!.reasoning).toEqual({ effort: 'disabled' });
+
+        await perCallDisabled.chat({ messages: canonicalFixture([{ role: 'user', content: 'hi' }]), enableThinking: false, effort: 'disabled' });
+        expect(requests[2]!.reasoning).toEqual({ effort: 'disabled' });
+
+        const noThinkingSupport = new ResponsesClient({
+            apiKey: 'sk-test',
+            baseURL: 'https://llmapi.example/v1',
+            model: 'gpt-6.3-astra',
+            supportsThinking: false,
+        });
+        await noThinkingSupport.chat({ messages: canonicalFixture([{ role: 'user', content: 'hi' }]), effort: 'disabled' });
+        expect(requests[3]!.reasoning).toEqual({ effort: 'disabled' });
     });
     describe('native web_search configuration and web_search_call parsing', () => {
         it.each([false, true])('sends minimal { type: "web_search" } when webSearch: true even with no function tools (stream=%s)', async (stream) => {

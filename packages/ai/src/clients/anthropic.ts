@@ -248,7 +248,7 @@ export class AnthropicClient implements ILLMClient {
                 };
             }
         }
-        if (effort && effort !== 'none') {
+        if (effort && effort !== 'none' && effort !== 'disabled') {
             (params as unknown as Record<string, unknown>).output_config = { effort };
         }
         this.addMessageCacheBreakpoints(params.messages as Anthropic.MessageParam[]);

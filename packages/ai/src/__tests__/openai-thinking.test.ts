@@ -64,4 +64,34 @@ describe('explicit OpenAI-compatible reasoning shapes', () => {
     expect(body.enable_thinking).toBe(false);
     expect(body).not.toHaveProperty('reasoning_effort');
   });
+  it('treats Responses-only effort disabled as disabling thinking across OpenAI-compatible formats without forwarding "disabled"', async () => {
+    const defaults = { enableThinking: true, thinkingBudget: 8192 };
+
+    const defaultOpenAI = await wire({ reasoningFormat: undefined, supportsReasoningEffort: true, defaults }, { effort: 'disabled' });
+    expect(defaultOpenAI).not.toHaveProperty('reasoning_effort');
+
+    const reasoningObj = await wire({ reasoningFormat: 'reasoning_object', supportsReasoningEffort: true, defaults }, { effort: 'disabled' });
+    expect(reasoningObj.reasoning).toEqual({ enabled: false });
+    expect(reasoningObj).not.toHaveProperty('reasoning_effort');
+
+    const thinkingObj = await wire({ reasoningFormat: 'thinking_object', supportsReasoningEffort: true, defaults }, { effort: 'disabled' });
+    expect(thinkingObj.thinking).toEqual({ type: 'disabled' });
+    expect(thinkingObj).not.toHaveProperty('reasoning_effort');
+
+    const thinkingObjOmitted = await wire({ reasoningFormat: 'thinking_object', omitDisabledThinking: true, supportsReasoningEffort: true, defaults }, { effort: 'disabled' });
+    expect(thinkingObjOmitted).not.toHaveProperty('thinking');
+    expect(thinkingObjOmitted).not.toHaveProperty('reasoning_effort');
+
+    const chatTemplate = await wire({ reasoningFormat: 'chat_template_kwargs', supportsReasoningEffort: true, defaults }, { effort: 'disabled' });
+    expect(chatTemplate.chat_template_kwargs).toEqual({ enable_thinking: false });
+    expect(chatTemplate).not.toHaveProperty('reasoning_effort');
+
+    const thinkingBudget = await wire({ reasoningFormat: 'thinking_budget', supportsReasoningEffort: true, defaults }, { effort: 'disabled' });
+    expect(thinkingBudget).not.toHaveProperty('thinking_budget');
+    expect(thinkingBudget).not.toHaveProperty('reasoning_effort');
+
+    const enableThinking = await wire({ reasoningFormat: 'enable_thinking', supportsReasoningEffort: true }, { enableThinking: true, effort: 'disabled' });
+    expect(enableThinking.enable_thinking).toBe(true);
+    expect(enableThinking).not.toHaveProperty('reasoning_effort');
+  });
 });
