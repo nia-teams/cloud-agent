@@ -152,6 +152,52 @@ describe('ResponsesClient (/v1/responses)', () => {
         await new ResponsesClient({ apiKey: 'test', model: 'gpt-6.1-sol', promptCacheKey }).chat({ messages: canonicalFixture([{ role: 'user', content: 'Hi' }]) });
         expect(sent).not.toHaveProperty('prompt_cache_key');
     });
+    describe.each([false, true])('service_tier passthrough (stream=%s)', (stream) => {
+        it.each([
+            { label: 'plain value', serviceTier: 'priority', expected: 'priority' },
+            { label: 'trimmed value', serviceTier: '  priority  ', expected: 'priority' },
+            { label: 'custom value', serviceTier: '\tflex\n', expected: 'flex' },
+        ])('sends service_tier for $label', async ({ serviceTier, expected }) => {
+            let sent: Record<string, unknown> = {};
+            vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+                sent = JSON.parse(init.body as string);
+                const response = { id: 'resp_tier', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 0 } };
+                return stream
+                    ? sseResponse([{ data: { type: 'response.completed', response } }])
+                    : Response.json(response);
+            }));
+            await new ResponsesClient({
+                apiKey: 'test',
+                model: 'gpt-6.1-sol',
+                baseURL: 'https://api.example/v1',
+                serviceTier,
+            }).chat({
+                messages: canonicalFixture([{ role: 'user', content: 'Hi' }]),
+                ...(stream ? { onStreamDelta: () => { } } : {}),
+            });
+            expect(sent.service_tier).toBe(expected);
+        });
+        it.each([undefined, '', '   \t\n '])('omits service_tier when absent or blank (%j)', async (serviceTier) => {
+            let sent: Record<string, unknown> = {};
+            vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+                sent = JSON.parse(init.body as string);
+                const response = { id: 'resp_no_tier', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 0 } };
+                return stream
+                    ? sseResponse([{ data: { type: 'response.completed', response } }])
+                    : Response.json(response);
+            }));
+            await new ResponsesClient({
+                apiKey: 'test',
+                model: 'gpt-6.1-sol',
+                baseURL: 'https://api.example/v1',
+                ...(serviceTier !== undefined ? { serviceTier } : {}),
+            }).chat({
+                messages: canonicalFixture([{ role: 'user', content: 'Hi' }]),
+                ...(stream ? { onStreamDelta: () => { } } : {}),
+            });
+            expect(sent).not.toHaveProperty('service_tier');
+        });
+    });
     it.each([
         { label: 'an Error', thrown: new Error('stream callback failed') },
         { label: 'undefined', thrown: undefined },

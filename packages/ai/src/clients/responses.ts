@@ -194,6 +194,7 @@ export interface ResponsesClientOptions {
     dispatcher?: Dispatcher;
     extraHeaders?: Record<string, string>;
     promptCacheKey?: string;
+    serviceTier?: string;
     webSearch?: boolean | ResponsesWebSearchConfig;
     /** Enable OpenAI Responses client-executed `video_read` tool (`{ type: 'video_read', execution: 'client' }`). */
     videoRead?: boolean;
@@ -406,6 +407,7 @@ export class ResponsesClient implements ILLMClient {
     private extraHeaders: Record<string, string>;
     private defaults: ChatDefaults;
     private readonly promptCacheKey?: string;
+    private readonly serviceTier?: string;
     private readonly webSearch?: boolean | ResponsesWebSearchConfig;
     private readonly videoRead: boolean;
     private readonly log: Logger;
@@ -413,6 +415,7 @@ export class ResponsesClient implements ILLMClient {
         this.log = scopeLogger(options.logger, 'responses');
         this.apiKey = options.apiKey;
         this.promptCacheKey = options.promptCacheKey?.trim() || undefined;
+        this.serviceTier = options.serviceTier?.trim() || undefined;
         this.webSearch = options.webSearch;
         this.videoRead = Boolean(options.videoRead);
         this.model = options.model;
@@ -547,6 +550,8 @@ export class ResponsesClient implements ILLMClient {
         };
         if (this.promptCacheKey)
             body.prompt_cache_key = this.promptCacheKey;
+        if (this.serviceTier)
+            body.service_tier = this.serviceTier;
         if (reasoning)
             body.reasoning = reasoning;
         if (responsesTools.length > 0) {
