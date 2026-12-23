@@ -95,4 +95,26 @@ describe('composable fallback', () => {
   const wrapped = withFallback(fail(policy()), { network: [client('unused')], policyViolation: policyClient, refusal });
   expect(await wrapped.chat(request)).toMatchObject({ usedFallbackModel: 'refusal' });
  });
+ it('forwards getMediaLimits as conservative min across static targets without invoking lazy factories', () => {
+  const withLimits = (name: string, maxRequestMediaBytes: number, maxMediaItemBytes: number): ILLMClient => ({
+   ...client(name),
+   getMediaLimits: () => ({ maxRequestMediaBytes, maxMediaItemBytes }),
+  });
+  const lazy = vi.fn(() => withLimits('lazy', 1, 1));
+  const primary = withLimits('primary', 64, 20);
+  const wrapped = withFallback(primary, {
+   network: [withLimits('net', 46, 25), lazy],
+   policyViolation: withLimits('policy', 50, 15),
+   refusal: client('no-limits'),
+  });
+  expect(wrapped.getMediaLimits?.()).toEqual({ maxRequestMediaBytes: 46, maxMediaItemBytes: 15 });
+  expect(lazy).not.toHaveBeenCalled();
+
+  const primaryOnly = withFallback(primary, { network: [lazy, client('no-limits')] });
+  expect(primaryOnly.getMediaLimits?.()).toEqual({ maxRequestMediaBytes: 64, maxMediaItemBytes: 20 });
+  expect(lazy).not.toHaveBeenCalled();
+
+  const noPrimaryLimits = withFallback(client('plain'), { network: [withLimits('net', 64, 20)] });
+  expect(noPrimaryLimits.getMediaLimits).toBeUndefined();
+ });
 });

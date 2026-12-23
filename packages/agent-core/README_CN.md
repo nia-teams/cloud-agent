@@ -375,7 +375,7 @@ const runtime = new AgentRuntime({
 
 - **预处理只做一次，不要在每次发请求时现读源文件或重复转换**：图片缩放/裁切、PDF 抽页、音视频转码应在工具执行时、调用 `ctx.storeMedia` 之前一次性完成；存入 `MediaStore` 的应是规整后的成品字节。后续轮次组装请求时只读 `MediaStore` 中的成品，不重读原文件也不重复转码。
 - **按需同时支持 Base64 和 URL**：仅支持 Base64 可能会遇到上游的大文件或视频体积限制；仅支持 URL 又无法服务私有内网文件或只收 Base64 的上游通道。需要支持两种传输方式的生产 `MediaStore`（如 MongoDB GridFS、OSS/S3、本地磁盘）应在 `put` 时编码一次，并将编码结果持久化在后端。`getBase64` 直接返回不带 `data:` 前缀的 Base64 字符串，不可用或不支持时返回 `null`。`getPublicUrl` 可按需上传并持久化缓存 HTTPS URL，避免重复上传（工具执行和请求发送阶段都可能调用）。
-- **预算与优雅降级**：会话存储只保存 `MediaRef` 指针。请求前运行时按从新到旧的顺序为 Base64 媒体分配固定的 20 MiB 原始字节预算，URL 媒体不占该预算。缺失、当前模型不支持或超出预算的媒体，仅在本次请求中替换为文字提示，不改写会话历史，也不中断会话。
+- **预算与优雅降级**：会话存储只保存 `MediaRef` 指针。`ctx.storeMedia` 按 `client.getMediaLimits?.()`（默认 20 MiB）对 `base64` 和 `reference` 媒体校验单项上限 `min(maxMediaItemBytes, maxRequestMediaBytes)`。请求前运行时按 `maxRequestMediaBytes` 对 `base64` 媒体执行确定性正向步进批量淘汰（总量未超限时全量追加；超限时按半预算步长批量淘汰最旧前缀，在同一步进窗口内保持 Prompt Cache 前缀逐字节一致），`url` 与 `reference` 媒体不占该预算。缺失、当前模型不支持或超出预算的媒体，仅在本次请求中替换为文字提示，不改写会话历史，也不中断会话。
 - **会话清理**：`InMemoryMediaStore` 仅在当前进程内存保存数据，只接收已有 URL、不负责上传字节，适用于单进程开发与测试。运行时调用 `MediaStore.put` 时直接传入 `sessionId`。会话停用后，应用可调用 `mediaStore.delete(sessionId)` 删除该会话的所有媒体。
 
 ### 并发执行顺序

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ResponsesClient } from '@nia-teams/ai';
 import { AgentRuntime, InMemoryMediaStore, RESPONSES_VIDEO_METADATA_TOOL_NAME, RESPONSES_VIDEO_READ_TOOL_NAME } from '../index.js';
-import type { AgentRuntimeConfig, MediaInputConfig, MediaRef, StoreMediaInput, Tool, ToolMessage } from '../index.js';
+import type { AgentRuntimeConfig, MediaInputConfig, MediaRef, RequestMediaLimits, StoreMediaInput, Tool, ToolMessage } from '../index.js';
+import { resolveRequestMedia } from '../media.js';
 import { MemoryStore, MockLLMClient, userEvent } from './fixtures.js';
 
 const MiB = 1024 * 1024;
@@ -425,6 +426,199 @@ describe('native tool media', () => {
                     audio: { start_seconds: 0, audio_url: `data:audio/wav;base64,${Buffer.from('wav0').toString('base64')}` },
                 },
             });
+        });
+    });
+
+    describe('per-protocol media budgets and deterministic step-batch eviction', () => {
+        const makeToolMsg = (id: string, refs: MediaRef[]): ToolMessage => ({
+            type: 'tool',
+            toolCallId: id,
+            content: `result-${id}`,
+            timestamp: new Date(0),
+            media: refs,
+        });
+
+        it('keeps all base64 media append-only while totalBytes <= maxRequestMediaBytes', async () => {
+            const mediaStore = new InMemoryMediaStore();
+            vi.spyOn(mediaStore, 'getBase64').mockResolvedValue('AAAA');
+            const messages = [0, 1, 2, 3].map(i => makeToolMsg(`t${i}`, [{ ...image, mediaId: `img-${i}`, sizeBytes: 10 * MiB }]));
+            const out = await resolveRequestMedia(
+                messages,
+                mediaStore,
+                { image: 'base64' },
+                new AbortController().signal,
+                { maxRequestMediaBytes: 46 * MiB, maxMediaItemBytes: 20 * MiB },
+            );
+            for (let i = 0; i < 4; i++) {
+                const msg = out[i] as ToolMessage & { resolvedMedia?: unknown[] };
+                expect(msg.resolvedMedia).toHaveLength(1);
+                expect(msg.content).toBe(`result-t${i}`);
+            }
+        });
+
+        it('keeps evicted prefix byte-for-byte stable across a full step window without mid-window double bust and evicts a full batch on step transition', async () => {
+            const mediaStore = new InMemoryMediaStore();
+            const getBase64 = vi.spyOn(mediaStore, 'getBase64').mockImplementation(async id => Buffer.from(id).toString('base64'));
+            const limits: RequestMediaLimits = { maxRequestMediaBytes: 46 * MiB, maxMediaItemBytes: 20 * MiB };
+            const signal = new AbortController().signal;
+
+            // Turn 1: 5 x 10 MiB = 50 MiB (> 46 MiB). stepBytes = 23 MiB, keepLow = 23 MiB, dropTarget = 23 MiB.
+            // Evicts forward until evictedSum >= 23 MiB: items 0, 1, 2 (30 MiB >= 23 MiB); keeps 3, 4 (20 MiB <= 46 MiB).
+            const turn1Msgs = [0, 1, 2, 3, 4].map(i => makeToolMsg(`t${i}`, [{ ...image, mediaId: `img-${i}`, sizeBytes: 10 * MiB }]));
+            const out1 = await resolveRequestMedia(turn1Msgs, mediaStore, { image: 'base64' }, signal, limits);
+            for (const i of [0, 1, 2]) {
+                expect((out1[i] as ToolMessage).content).toContain('exceeded 46 MiB request media budget');
+                expect((out1[i] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toBeUndefined();
+                expect(getBase64).not.toHaveBeenCalledWith(`img-${i}`);
+            }
+            expect((out1[3] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toHaveLength(1);
+            expect((out1[4] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toHaveLength(1);
+
+            // Turn 2: +10 MiB -> 60 MiB. dropTarget stays 23 MiB. Prefix [0..4] is byte-for-byte identical!
+            const turn2Msgs = [...turn1Msgs, makeToolMsg('t5', [{ ...image, mediaId: 'img-5', sizeBytes: 10 * MiB }])];
+            const out2 = await resolveRequestMedia(turn2Msgs, mediaStore, { image: 'base64' }, signal, limits);
+            expect(JSON.stringify(out2.slice(0, out1.length))).toBe(JSON.stringify(out1));
+            expect((out2[5] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toHaveLength(1);
+
+            // Turn 3: +7 MiB -> 67 MiB (near upper edge of step window: 67 - 23 = 44 < 46).
+            // dropTarget still 23 MiB -> zero mid-window double bust! Prefix [0..5] is byte-for-byte identical!
+            const turn3Msgs = [...turn2Msgs, makeToolMsg('t6', [{ ...image, mediaId: 'img-6', sizeBytes: 7 * MiB }])];
+            const out3 = await resolveRequestMedia(turn3Msgs, mediaStore, { image: 'base64' }, signal, limits);
+            expect(JSON.stringify(out3.slice(0, out2.length))).toBe(JSON.stringify(out2));
+            expect((out3[6] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toHaveLength(1);
+
+            // Turn 4: +2 MiB -> 69 MiB. dropTarget jumps to 46 MiB -> evicts items 0..4 (50 MiB >= 46 MiB), keeps 5..7 (19 MiB).
+            const turn4Msgs = [...turn3Msgs, makeToolMsg('t7', [{ ...image, mediaId: 'img-7', sizeBytes: 2 * MiB }])];
+            const out4 = await resolveRequestMedia(turn4Msgs, mediaStore, { image: 'base64' }, signal, limits);
+            for (const i of [0, 1, 2, 3, 4]) {
+                const msg = out4[i] as ToolMessage & { resolvedMedia?: unknown[] };
+                expect(msg.resolvedMedia).toBeUndefined();
+                expect(msg.content).toContain('exceeded 46 MiB request media budget');
+            }
+            for (const i of [5, 6, 7]) {
+                const msg = out4[i] as ToolMessage & { resolvedMedia?: unknown[] };
+                expect(msg.resolvedMedia).toHaveLength(1);
+            }
+        });
+
+        it('excludes single oversized items (> maxRequestMediaBytes) without inflating totalBytes to evict valid older media', async () => {
+            const mediaStore = new InMemoryMediaStore();
+            const getBase64 = vi.spyOn(mediaStore, 'getBase64').mockResolvedValue('AAAA');
+            const messages = [
+                makeToolMsg('t0', [{ ...image, mediaId: 'img-0', sizeBytes: 4 * MiB }]),
+                makeToolMsg('t1', [{ ...image, mediaId: 'img-1', sizeBytes: 4 * MiB }]),
+                makeToolMsg('t2', [{ ...image, mediaId: 'img-2', sizeBytes: 4 * MiB }]),
+                makeToolMsg('t3', [{ ...image, mediaId: 'img-3', sizeBytes: 4 * MiB }]),
+                makeToolMsg('t4', [{ ...image, mediaId: 'oversized', sizeBytes: 25 * MiB }]),
+            ];
+            const out = await resolveRequestMedia(
+                messages,
+                mediaStore,
+                { image: 'base64' },
+                new AbortController().signal,
+                { maxRequestMediaBytes: 20 * MiB, maxMediaItemBytes: 20 * MiB },
+            );
+            for (const i of [0, 1, 2, 3]) {
+                expect((out[i] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toHaveLength(1);
+            }
+            expect((out[4] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toBeUndefined();
+            expect((out[4] as ToolMessage).content).toContain('exceeded 20 MiB request media budget');
+            expect(getBase64).not.toHaveBeenCalledWith('oversized');
+        });
+
+        it('keeps the newest 1-byte item when maxRequestMediaBytes is 1', async () => {
+            const mediaStore = new InMemoryMediaStore();
+            vi.spyOn(mediaStore, 'getBase64').mockResolvedValue(Buffer.from('a').toString('base64'));
+            const messages = [
+                makeToolMsg('t0', [{ ...image, mediaId: 'b0', sizeBytes: 1 }]),
+                makeToolMsg('t1', [{ ...image, mediaId: 'b1', sizeBytes: 1 }]),
+            ];
+            const out = await resolveRequestMedia(
+                messages,
+                mediaStore,
+                { image: 'base64' },
+                new AbortController().signal,
+                { maxRequestMediaBytes: 1, maxMediaItemBytes: 1 },
+            );
+            expect((out[0] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toBeUndefined();
+            expect((out[0] as ToolMessage).content).toContain('exceeded 1 B request media budget');
+            expect((out[1] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toHaveLength(1);
+        });
+
+        it('applies the hard-cap guard when a huge item straddles dropTarget', async () => {
+            const mediaStore = new InMemoryMediaStore();
+            vi.spyOn(mediaStore, 'getBase64').mockResolvedValue('AAAA');
+            const messages = [
+                makeToolMsg('t0', [{ ...image, mediaId: 'huge', sizeBytes: 12 * MiB }]),
+                makeToolMsg('t1', [{ ...image, mediaId: 'next', sizeBytes: 10 * MiB }]),
+            ];
+            // maxBytes = 20 MiB, stepBytes = 10 MiB, keepLow = 10 MiB, total = 22 MiB -> dropTarget = 10 MiB.
+            // Item 0 has cumBytes = 12 MiB > 10 MiB, so hard-cap guard must still evict item 0.
+            const out = await resolveRequestMedia(
+                messages,
+                mediaStore,
+                { image: 'base64' },
+                new AbortController().signal,
+                { maxRequestMediaBytes: 20 * MiB, maxMediaItemBytes: 20 * MiB },
+            );
+            expect((out[0] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toBeUndefined();
+            expect((out[0] as ToolMessage).content).toContain('exceeded 20 MiB request media budget');
+            expect((out[1] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toHaveLength(1);
+        });
+
+        it('leaves url and reference media unaffected during base64 step-batch eviction and formats non-integer MiB limits', async () => {
+            const mediaStore = new InMemoryMediaStore();
+            vi.spyOn(mediaStore, 'getBase64').mockResolvedValue('AAAA');
+            vi.spyOn(mediaStore, 'getPublicUrl').mockResolvedValue(imageUrl);
+            const messages = [
+                makeToolMsg('t0', [
+                    { ...video, mediaId: 'vid-ref', sizeBytes: 15 * MiB },
+                    { ...image, mediaId: 'img-0', sizeBytes: 1 * MiB },
+                ]),
+                makeToolMsg('t1', [
+                    { type: 'audio', mimeType: 'audio/mpeg', mediaId: 'aud-url', sizeBytes: 50 * MiB },
+                    { ...image, mediaId: 'img-1', sizeBytes: 1 * MiB },
+                ]),
+            ];
+            const out = await resolveRequestMedia(
+                messages,
+                mediaStore,
+                { image: 'base64', audio: 'url', video: 'reference' },
+                new AbortController().signal,
+                { maxRequestMediaBytes: 1.5 * MiB, maxMediaItemBytes: 1.5 * MiB },
+            );
+            const out0 = out[0] as ToolMessage & { resolvedMedia?: Array<{ type: string }> };
+            const out1 = out[1] as ToolMessage & { resolvedMedia?: Array<{ type: string }> };
+            expect(out0.resolvedMedia).toEqual([{ ...video, mediaId: 'vid-ref', url: '' }]);
+            expect(out0.content).toContain('exceeded 1.5 MiB request media budget');
+            expect(out1.resolvedMedia?.map(p => p.type)).toEqual(['audio', 'image']);
+        });
+
+        it('enforces client.getMediaLimits() for storeToolMedia item caps and request budgets in AgentRuntime', async () => {
+            const mediaStore = new InMemoryMediaStore();
+            const runWithLimits = async (limits: RequestMediaLimits, bytesSize: number) => {
+                const store = new MemoryStore([userEvent('read')]);
+                const client = new MockLLMClient([{ toolCalls: [toolCall('read')] }, { content: 'done' }]);
+                client.getMediaLimits = () => limits;
+                const runtime = new AgentRuntime({ store, sessionId: 's', mediaStore, mediaInput: { image: 'base64' } });
+                await runtime.run({ client, systemPrompt: '', tools: [storeMedia({ ...image, bytes: Buffer.alloc(1), sizeBytes: bytesSize })] });
+                return store.stored.find(m => m.type === 'tool')!;
+            };
+
+            // Item cap is min(maxMediaItemBytes, maxRequestMediaBytes) = 20 MiB even when request budget is 46 MiB.
+            const rejectedAt20 = await runWithLimits({ maxRequestMediaBytes: 46 * MiB, maxMediaItemBytes: 20 * MiB }, 20 * MiB + 1);
+            expect(rejectedAt20.isError).toBe(true);
+            expect(rejectedAt20.content).toContain('exceeded the 20 MiB request media budget.');
+
+            // Item cap shrinks to maxRequestMediaBytes (10 MiB) when smaller than maxMediaItemBytes (20 MiB).
+            const rejectedAt10 = await runWithLimits({ maxRequestMediaBytes: 10 * MiB, maxMediaItemBytes: 20 * MiB }, 10 * MiB + 1);
+            expect(rejectedAt10.isError).toBe(true);
+            expect(rejectedAt10.content).toContain('exceeded the 10 MiB request media budget.');
+
+            // Item cap grows when both limits are raised.
+            const acceptedAt25 = await runWithLimits({ maxRequestMediaBytes: 46 * MiB, maxMediaItemBytes: 30 * MiB }, 25 * MiB);
+            expect(acceptedAt25.isError).toBe(false);
+            expect(acceptedAt25.media).toHaveLength(1);
         });
     });
 });

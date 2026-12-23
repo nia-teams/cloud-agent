@@ -208,6 +208,8 @@ Unsupported modalities throw an explicit error. For base64 audio, Chat Completio
 
 For Chat Completions audio URLs, `audioUrlFormat: "infer"` (the default) uses the case-insensitive file extension in the URL path. Query strings and fragments are ignored for inference, and missing or unsupported extensions throw. Set `audioUrlFormat: "omit"` on `OpenAIClient` (or `createClient` with `protocol: "openai-completions"`) if your endpoint expects an audio URL without `input_audio.format`. This option does not affect base64 audio.
 
+Each protocol client implements `getMediaLimits(): RequestMediaLimits` (`{ maxRequestMediaBytes, maxMediaItemBytes }`), backed by `getDefaultMediaLimitsForProvider(provider)` from `@nia-teams/ai/protocol` (46 MiB request / 20 MiB item for `openai` and `responses`, 64 MiB / 20 MiB for `gemini`, and 20 MiB / 20 MiB for `anthropic` and other providers). Pass `maxRequestMediaBytes` or `maxMediaItemBytes` in client options to override per instance; `withFallback` forwards the conservative minimum across static targets without invoking lazy factories.
+
 ## Three-Tier Fallback (`withFallback`)
 
 `withFallback(primary, options)` wraps an `ILLMClient` instance (or lazy factory `() => ILLMClient | Promise<ILLMClient>`):

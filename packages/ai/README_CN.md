@@ -208,6 +208,8 @@ const gemini = new GeminiClient({
 
 对于 Chat Completions 的音频 URL，`audioUrlFormat: "infer"`（默认）根据 URL 路径中的文件扩展名推断格式，不区分大小写。推断时忽略查询字符串和片段；扩展名缺失或不受支持时会报错。如果端点要求发送音频 URL 时省略 `input_audio.format`，请在 `OpenAIClient`（或使用 `protocol: "openai-completions"` 的 `createClient`）中设置 `audioUrlFormat: "omit"`。此选项不影响 base64 音频。
 
+四个协议客户端均实现 `getMediaLimits(): RequestMediaLimits`（`{ maxRequestMediaBytes, maxMediaItemBytes }`），默认值统一由 `@nia-teams/ai/protocol` 的 `getDefaultMediaLimitsForProvider(provider)` 提供（`openai`/`responses` 单请求 46 MiB / 单项 20 MiB，`gemini` 64 MiB / 20 MiB，`anthropic` 及其他协议 20 MiB / 20 MiB）。可在客户端选项中传 `maxRequestMediaBytes`、`maxMediaItemBytes` 按实例覆盖；`withFallback` 转发所有静态目标中的保守最小值，且不提前调用惰性工厂。
+
 ## 三层 Fallback（`withFallback`）
 
 `withFallback(primary, options)` 包装 `ILLMClient` 实例（或惰性工厂函数 `() => ILLMClient | Promise<ILLMClient>`）：

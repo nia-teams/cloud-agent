@@ -1,14 +1,53 @@
-import type { AgentMessage, EventMessage, MediaInputConfig, MediaRef, OutboundAgentMessage, ResolvedMediaPart, ToolMessage } from '@nia-teams/ai/protocol';
+import {
+    DEFAULT_MAX_MEDIA_ITEM_BYTES,
+    DEFAULT_MAX_REQUEST_MEDIA_BYTES,
+    type AgentMessage,
+    type EventMessage,
+    type MediaInputConfig,
+    type MediaRef,
+    type OutboundAgentMessage,
+    type RequestMediaLimits,
+    type ResolvedMediaPart,
+    type ToolMessage,
+} from '@nia-teams/ai/protocol';
 import type { MediaStore, StoreMediaInput } from './types.js';
 
-const DEFAULT_MAX_REQUEST_MEDIA_BYTES = 20 * 1024 * 1024;
+const MiB = 1024 * 1024;
 
 function isHttpsUrl(value: string | null | undefined): value is string {
     return typeof value === 'string' && /^https:\/\//i.test(value) && URL.canParse(value);
 }
 
-export async function storeToolMedia(store: MediaStore, input: StoreMediaInput, sessionId: string,
-    currentMediaInput: () => MediaInputConfig | undefined): Promise<MediaRef> {
+function normalizePositiveLimit(value: number | undefined, fallback: number): number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
+function resolveEffectiveMediaLimits(limits?: Partial<RequestMediaLimits>): RequestMediaLimits {
+    return {
+        maxRequestMediaBytes: normalizePositiveLimit(limits?.maxRequestMediaBytes, DEFAULT_MAX_REQUEST_MEDIA_BYTES),
+        maxMediaItemBytes: normalizePositiveLimit(limits?.maxMediaItemBytes, DEFAULT_MAX_MEDIA_ITEM_BYTES),
+    };
+}
+
+function formatBudgetBytes(bytes: number): string {
+    const mib = bytes / MiB;
+    if (bytes % MiB === 0) {
+        return `${mib} MiB`;
+    }
+    const rounded = Number(mib.toFixed(2));
+    if (rounded > 0) {
+        return `${rounded} MiB`;
+    }
+    return `${bytes} B`;
+}
+
+export async function storeToolMedia(
+    store: MediaStore,
+    input: StoreMediaInput,
+    sessionId: string,
+    currentMediaInput: () => MediaInputConfig | undefined,
+    limits?: Partial<RequestMediaLimits>,
+): Promise<MediaRef> {
     const { bytes, publicUrl, type, mimeType } = input;
     if (!bytes && !publicUrl)
         throw new Error('Media requires bytes or a public URL.');
@@ -25,8 +64,10 @@ export async function storeToolMedia(store: MediaStore, input: StoreMediaInput, 
     if (transport === 'base64' || transport === 'reference') {
         if (!bytes)
             throw new Error(`The current model requires bytes for ${type} media.`);
-        if (sizeBytes > DEFAULT_MAX_REQUEST_MEDIA_BYTES || bytes.byteLength > DEFAULT_MAX_REQUEST_MEDIA_BYTES)
-            throw new Error(`${type} media exceeded the 20 MiB request media budget.`);
+        const effectiveLimits = resolveEffectiveMediaLimits(limits);
+        const effectiveItemLimit = Math.min(effectiveLimits.maxMediaItemBytes, effectiveLimits.maxRequestMediaBytes);
+        if (sizeBytes > effectiveItemLimit || bytes.byteLength > effectiveItemLimit)
+            throw new Error(`${type} media exceeded the ${formatBudgetBytes(effectiveItemLimit)} request media budget.`);
     }
     let mediaId: string;
     try {
@@ -61,11 +102,64 @@ export function hasMediaRefs(message: AgentMessage): message is (EventMessage | 
     return (message.type === 'tool' || message.type === 'event') && !!message.media?.length;
 }
 
-export async function resolveRequestMedia(messages: AgentMessage[], store: MediaStore | undefined,
-    mediaInput: MediaInputConfig | undefined, signal: AbortSignal): Promise<OutboundAgentMessage[]> {
+export async function resolveRequestMedia(
+    messages: AgentMessage[],
+    store: MediaStore | undefined,
+    mediaInput: MediaInputConfig | undefined,
+    signal: AbortSignal,
+    limits?: Partial<RequestMediaLimits>,
+): Promise<OutboundAgentMessage[]> {
     const outbound: OutboundAgentMessage[] = [...messages];
-    let remaining = DEFAULT_MAX_REQUEST_MEDIA_BYTES;
-    const overBudget = 'exceeded 20 MiB request media budget';
+    const { maxRequestMediaBytes: maxBytes } = resolveEffectiveMediaLimits(limits);
+    const overBudget = `exceeded ${formatBudgetBytes(maxBytes)} request media budget`;
+
+    // Deterministic forward step-batch eviction for base64 media:
+    // keeps the evicted prefix byte-for-byte stable across turns within each step window.
+    const evicted = new Set<string>();
+    if (store) {
+        const base64Items: Array<{ key: string; sizeBytes: number }> = [];
+        let totalBytes = 0;
+        for (let i = 0; i < messages.length; i++) {
+            const message = messages[i];
+            if (!hasMediaRefs(message))
+                continue;
+            for (let j = 0; j < message.media.length; j++) {
+                const ref = message.media[j];
+                if (mediaInput?.[ref.type] !== 'base64')
+                    continue;
+                const itemBytes = Number.isFinite(ref.sizeBytes) && ref.sizeBytes > 0 ? ref.sizeBytes : 0;
+                if (itemBytes > maxBytes) {
+                    evicted.add(`${i}:${j}`);
+                    continue;
+                }
+                totalBytes += itemBytes;
+                base64Items.push({ key: `${i}:${j}`, sizeBytes: itemBytes });
+            }
+        }
+        if (totalBytes > maxBytes) {
+            const stepBytes = Math.max(1, Math.floor(maxBytes / 2));
+            const keepLow = Math.max(1, maxBytes - stepBytes);
+            const dropTarget = Math.floor((totalBytes - keepLow) / stepBytes) * stepBytes;
+            let evictedCount = 0;
+            let evictedSum = 0;
+            let remainingSum = totalBytes;
+            while (evictedCount < base64Items.length && evictedSum < dropTarget) {
+                const item = base64Items[evictedCount];
+                evicted.add(item.key);
+                evictedSum += item.sizeBytes;
+                remainingSum -= item.sizeBytes;
+                evictedCount++;
+            }
+            while (evictedCount < base64Items.length && remainingSum > maxBytes) {
+                const item = base64Items[evictedCount];
+                evicted.add(item.key);
+                remainingSum -= item.sizeBytes;
+                evictedCount++;
+            }
+        }
+    }
+
+    let remaining = maxBytes;
     for (let i = messages.length - 1; i >= 0; i--) {
         const message = messages[i];
         if (!hasMediaRefs(message))
@@ -73,7 +167,8 @@ export async function resolveRequestMedia(messages: AgentMessage[], store: Media
         const { media, ...messageWithoutRefs } = message;
         const resolvedMedia: ResolvedMediaPart[] = [];
         const notes: string[] = [];
-        for (const { type, mediaId, mimeType, sizeBytes, timestampSeconds, startSeconds } of media) {
+        for (let j = 0; j < media.length; j++) {
+            const { type, mediaId, mimeType, sizeBytes, timestampSeconds, startSeconds } = media[j];
             signal.throwIfAborted();
             const timing = {
                 ...(typeof timestampSeconds === 'number' && Number.isFinite(timestampSeconds) ? { timestampSeconds } : {}),
@@ -106,7 +201,7 @@ export async function resolveRequestMedia(messages: AgentMessage[], store: Media
                     unavailable = `${type} public URL is missing or expired`;
                 }
                 else if (transport === 'base64') {
-                    if (sizeBytes > remaining) {
+                    if (evicted.has(`${i}:${j}`) || sizeBytes > remaining) {
                         unavailable = overBudget;
                     }
                     else {

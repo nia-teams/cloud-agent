@@ -3,7 +3,8 @@ import type { Dispatcher } from 'undici';
 import { getDefaultHttpDispatcher } from '../proxy-dispatcher.js';
 import { GeminiAdapter } from '../adapters/gemini.js';
 import { readBoundedErrorBody, sanitizeUpstreamErrorBody } from './openai.js';
-import type { ILLMClient, LLMChatRequest, LLMChatResponse, LLMToolCall, ReasoningEffort, StreamDelta, ChatDefaults, } from '../types.js';
+import { resolveClientMediaLimits } from './media-limits.js';
+import type { ILLMClient, LLMChatRequest, LLMChatResponse, LLMToolCall, ReasoningEffort, RequestMediaLimits, StreamDelta, ChatDefaults, } from '../types.js';
 import { scopeLogger, type Logger } from '../logger.js';
 const LOCAL_TOOL_CALL_ID_PREFIX = 'gemini-local:';
 /**
@@ -288,6 +289,8 @@ export interface GeminiClientOptions {
     baseURL?: string;
     sessionId?: string;
     defaults?: ChatDefaults;
+    maxRequestMediaBytes?: number;
+    maxMediaItemBytes?: number;
 }
 export class GeminiClient implements ILLMClient {
     private extraHeaders: Record<string, string>;
@@ -298,6 +301,7 @@ export class GeminiClient implements ILLMClient {
     private baseURL: string;
     private sessionId?: string;
     private defaults: ChatDefaults;
+    private readonly mediaLimits: RequestMediaLimits;
     private readonly log: Logger;
     private fetch(url: string, init: RequestInit): Promise<Response> {
         if (this.dispatcher) Object.assign(init, { dispatcher: this.dispatcher });
@@ -313,6 +317,7 @@ export class GeminiClient implements ILLMClient {
         this.baseURL = (options.baseURL || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
         this.sessionId = options.sessionId;
         this.defaults = options.defaults ?? {};
+        this.mediaLimits = resolveClientMediaLimits('gemini', options);
     }
     async chat(request: LLMChatRequest): Promise<LLMChatResponse> {
         const providerMessages = new GeminiAdapter().fromStorage(request.messages, request.systemPrompt ?? '', this.model);
@@ -582,5 +587,8 @@ export class GeminiClient implements ILLMClient {
     }
     getModelName(): string {
         return this.model;
+    }
+    getMediaLimits(): RequestMediaLimits {
+        return { ...this.mediaLimits };
     }
 }

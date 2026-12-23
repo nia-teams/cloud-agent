@@ -11,6 +11,10 @@ export type AiPostContext = string | {
 export type MediaModality = 'image' | 'audio' | 'video' | 'pdf';
 export type MediaTransport = 'base64' | 'url' | 'reference';
 export type MediaInputConfig = Partial<Record<MediaModality, MediaTransport>>;
+export interface RequestMediaLimits {
+    maxRequestMediaBytes: number;
+    maxMediaItemBytes: number;
+}
 export interface MediaRef {
     type: MediaModality;
     mediaId: string;
@@ -194,4 +198,5 @@ export interface ILLMClient<TMessage = OutboundAgentMessage> {
     chat(request: LLMChatRequest<TMessage>): Promise<LLMChatResponse>;
     getProviderName(): string;
     getModelName(): string;
+    getMediaLimits?(): RequestMediaLimits;
 }

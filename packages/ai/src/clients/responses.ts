@@ -7,9 +7,10 @@ import { _iterSSEMessages } from 'openai/streaming';
 import type { Dispatcher } from 'undici';
 import { createProxyDispatcher, getDefaultHttpDispatcher } from '../proxy-dispatcher.js';
 import { repairToolInputJson } from './tool-input-repair.js';
+import { resolveClientMediaLimits } from './media-limits.js';
 import { CitationMarkupStreamSanitizer, stripCitationMarkup, stripCitationMarkupFromToolInput } from './citation-markup.js';
 import { MalformedToolArgumentsError, OpenAICompatibleHttpError, OpenAIStreamProtocolError, UpstreamStreamError, parseUpstreamErrorBodyMetadata, parseUpstreamErrorMetadata, readBoundedErrorBody, sanitizeUpstreamErrorBody, type AnthropicBase64DocumentBlock, type AnthropicBase64ImageBlock, type OpenAIFileBlock, type OpenAIImageUrlBlock, type OpenAITextBlock, type UpstreamRequestMeta, } from './openai.js';
-import type { ILLMClient, LLMChatRequest, LLMChatResponse, LLMToolCall, ServerToolCall, ServerToolCallAction, ServerToolCallSource, StreamDelta, ChatDefaults, } from '../types.js';
+import type { ILLMClient, LLMChatRequest, LLMChatResponse, LLMToolCall, RequestMediaLimits, ServerToolCall, ServerToolCallAction, ServerToolCallSource, StreamDelta, ChatDefaults, } from '../types.js';
 import { scopeLogger, type Logger } from '../logger.js';
 export type ResponsesInputContentPart = {
     type: 'input_text' | 'output_text';
@@ -199,6 +200,8 @@ export interface ResponsesClientOptions {
     /** Enable OpenAI Responses client-executed `video_read` tool (`{ type: 'video_read', execution: 'client' }`). */
     videoRead?: boolean;
     defaults?: ChatDefaults;
+    maxRequestMediaBytes?: number;
+    maxMediaItemBytes?: number;
 }
 const VALID_CONFIGURATION_UPDATE_EFFORTS = Object.freeze([
     'none',
@@ -411,6 +414,7 @@ export class ResponsesClient implements ILLMClient {
     private readonly serviceTier?: string;
     private readonly webSearch?: boolean | ResponsesWebSearchConfig;
     private readonly videoRead: boolean;
+    private readonly mediaLimits: RequestMediaLimits;
     private readonly log: Logger;
     constructor(options: ResponsesClientOptions) {
         this.log = scopeLogger(options.logger, 'responses');
@@ -427,12 +431,16 @@ export class ResponsesClient implements ILLMClient {
         this.proxyAgent = options.dispatcher ?? this.ownedProxyAgent ?? getDefaultHttpDispatcher();
         this.extraHeaders = options.extraHeaders ?? {};
         this.defaults = options.defaults ?? {};
+        this.mediaLimits = resolveClientMediaLimits('responses', options);
     }
     getProviderName(): string {
         return this.providerName;
     }
     getModelName(): string {
         return this.model;
+    }
+    getMediaLimits(): RequestMediaLimits {
+        return { ...this.mediaLimits };
     }
     async close(): Promise<void> {
         await this.ownedProxyAgent?.close();

@@ -2,7 +2,8 @@ import { AnthropicAdapter } from '../adapters/anthropic.js';
 import Anthropic from '@anthropic-ai/sdk';
 import { scopeLogger, type Logger } from '../logger.js';
 import { repairToolInputJson } from './tool-input-repair.js';
-import type { ILLMClient, LLMChatRequest, LLMChatResponse, LLMToolCall, StreamDelta, ChatDefaults, } from '../types.js';
+import { resolveClientMediaLimits } from './media-limits.js';
+import type { ILLMClient, LLMChatRequest, LLMChatResponse, LLMToolCall, RequestMediaLimits, StreamDelta, ChatDefaults, } from '../types.js';
 const CACHE_BREAKPOINT: Anthropic.CacheControlEphemeral = Object.freeze({ type: 'ephemeral' });
 // Retry only a precisely recognized parameter rejection; never retry caller cancellation or a partial stream.
 function withoutRootCacheOnParameterError(params: Anthropic.MessageCreateParams, error: unknown, signal?: AbortSignal): Anthropic.MessageCreateParams | undefined {
@@ -145,6 +146,8 @@ export interface AnthropicClientOptions {
     supportsDeferLoading?: boolean;
     /** Caller override: send all tool schemas even if the endpoint supports deferral. */
     disableToolDeferral?: boolean;
+    maxRequestMediaBytes?: number;
+    maxMediaItemBytes?: number;
 }
 type AnthropicLike = Anthropic;
 const MID_CONVERSATION_TOOL_CHANGES_BETA = 'mid-conversation-tool-changes-2026-07-01';
@@ -157,6 +160,7 @@ export class AnthropicClient implements ILLMClient {
     private supportsMidConversationTools: boolean;
     private supportsDeferLoading: boolean;
     private disableToolDeferral: boolean;
+    private readonly mediaLimits: RequestMediaLimits;
     private readonly log: Logger;
     constructor(options: AnthropicClientOptions) {
         this.log = scopeLogger(options.logger, 'anthropic-client');
@@ -180,6 +184,7 @@ export class AnthropicClient implements ILLMClient {
         this.supportsMidConversationTools = options.supportsMidConversationTools ?? false;
         this.supportsDeferLoading = options.supportsDeferLoading ?? false;
         this.disableToolDeferral = options.disableToolDeferral ?? false;
+        this.mediaLimits = resolveClientMediaLimits('anthropic', options);
     }
     async chat(request: LLMChatRequest): Promise<LLMChatResponse> {
         const providerMessages = new AnthropicAdapter().fromStorage(request.messages, request.systemPrompt ?? '', this.model, { supportsMidConversationTools: this.supportsMidConversationTools });
@@ -700,5 +705,8 @@ export class AnthropicClient implements ILLMClient {
     }
     getModelName(): string {
         return this.model;
+    }
+    getMediaLimits(): RequestMediaLimits {
+        return { ...this.mediaLimits };
     }
 }

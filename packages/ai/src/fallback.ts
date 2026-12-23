@@ -16,8 +16,30 @@ async function retry(target: FallbackTarget, request: LLMChatRequest): Promise<L
     const response = await client.chat(request);
     return { ...response, usedFallbackModel: response.usedFallbackModel ?? client.getModelName() };
 }
-function wrap(primary: ILLMClient, chat: ILLMClient['chat']): ILLMClient {
-    return { chat, getModelName: () => primary.getModelName(), getProviderName: () => primary.getProviderName() };
+function wrap(primary: ILLMClient, chat: ILLMClient['chat'], targets: readonly FallbackTarget[] = []): ILLMClient {
+    const wrapped: ILLMClient = {
+        chat,
+        getModelName: () => primary.getModelName(),
+        getProviderName: () => primary.getProviderName(),
+    };
+    if (primary.getMediaLimits) {
+        const getPrimaryLimits = primary.getMediaLimits.bind(primary);
+        const staticTargets = targets.filter((target): target is ILLMClient => typeof target !== 'function');
+        wrapped.getMediaLimits = () => {
+            let limits = { ...getPrimaryLimits() };
+            for (const target of staticTargets) {
+                const targetLimits = target.getMediaLimits?.();
+                if (targetLimits) {
+                    limits = {
+                        maxRequestMediaBytes: Math.min(limits.maxRequestMediaBytes, targetLimits.maxRequestMediaBytes),
+                        maxMediaItemBytes: Math.min(limits.maxMediaItemBytes, targetLimits.maxMediaItemBytes),
+                    };
+                }
+            }
+            return limits;
+        };
+    }
+    return wrapped;
 }
 export function withFallback(primary: ILLMClient, options: FallbackOptions): ILLMClient {
     let client = primary;
@@ -50,7 +72,7 @@ export function withFallback(primary: ILLMClient, options: FallbackOptions): ILL
                 }
                 throw new AggregateError(errors, 'All transport attempts failed', { cause: error });
             }
-        });
+        }, options.network);
     }
     if (options.policyViolation) {
         const inner = client;
@@ -73,7 +95,7 @@ export function withFallback(primary: ILLMClient, options: FallbackOptions): ILL
                     throw error;
                 }
             }
-        });
+        }, [options.policyViolation]);
     }
     if (options.refusal) {
         const inner = client;
@@ -90,7 +112,7 @@ export function withFallback(primary: ILLMClient, options: FallbackOptions): ILL
                 options.logger?.warn({ error }, 'Refusal fallback failed');
                 return response;
             }
-        });
+        }, [options.refusal]);
     }
     return client;
 }

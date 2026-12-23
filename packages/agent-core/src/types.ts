@@ -1,6 +1,6 @@
-import type { ILLMClient, AgentMessage, AssistantMessage, ToolMessage, EventMessage, SystemInjectionMessage, SystemInjectionBlock, LLMChatRequest, LLMChatResponse, LLMToolCall, ToolDefinition, AiPostContext, ToolExecutionResult, MediaModality, MediaTransport, MediaInputConfig, MediaRef, ResolvedMediaPart, OutboundAgentMessage, } from '@nia-teams/ai/protocol';
+import type { ILLMClient, AgentMessage, AssistantMessage, ToolMessage, EventMessage, SystemInjectionMessage, SystemInjectionBlock, LLMChatRequest, LLMChatResponse, LLMToolCall, ToolDefinition, AiPostContext, ToolExecutionResult, MediaModality, MediaTransport, MediaInputConfig, MediaRef, RequestMediaLimits, ResolvedMediaPart, OutboundAgentMessage, } from '@nia-teams/ai/protocol';
 import type { StreamEvent } from './protocol/events.js';
-export type { AgentMessage, AssistantMessage, ToolMessage, EventMessage, SystemInjectionMessage, SystemInjectionBlock, LLMChatRequest, LLMChatResponse, LLMToolCall, ILLMClient, ToolDefinition, AiPostContext, ToolExecutionResult, MediaModality, MediaTransport, MediaInputConfig, MediaRef, ResolvedMediaPart, OutboundAgentMessage, };
+export type { AgentMessage, AssistantMessage, ToolMessage, EventMessage, SystemInjectionMessage, SystemInjectionBlock, LLMChatRequest, LLMChatResponse, LLMToolCall, ILLMClient, ToolDefinition, AiPostContext, ToolExecutionResult, MediaModality, MediaTransport, MediaInputConfig, MediaRef, RequestMediaLimits, ResolvedMediaPart, OutboundAgentMessage, };
 export interface ConversationStore {
     loadAll(): Promise<AgentMessage[]>;
     fetchNew(): Promise<AgentMessage[]>;

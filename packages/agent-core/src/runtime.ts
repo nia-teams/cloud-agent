@@ -111,6 +111,7 @@ export class AgentRuntime {
         const sessionId = cfg.sessionId;
         const { mediaStore } = cfg;
         const currentMediaInput = () => typeof cfg.mediaInput === 'function' ? cfg.mediaInput() : cfg.mediaInput;
+        const currentMediaLimits = () => client.getMediaLimits?.();
         const maxLoopIterations = cfg.maxLoopIterations ?? DEFAULT_MAX_LOOP_ITERATIONS;
         const llmCallTimeoutMs = cfg.llmCallTimeoutMs ?? DEFAULT_LLM_CALL_TIMEOUT_MS;
         const llmIdleTimeoutMs = cfg.llmIdleTimeoutMs ?? DEFAULT_LLM_IDLE_TIMEOUT_MS;
@@ -209,7 +210,7 @@ export class AgentRuntime {
                 executeSubagent: (input: Record<string, unknown>) => subagentExecutor!.execute(input, makeToolCtx(toolCallId, parentAssistantSnapshot)),
             } : {}),
             ...(mediaStore ? {
-                storeMedia: (input) => storeToolMedia(mediaStore, input, sessionId, currentMediaInput),
+                storeMedia: (input) => storeToolMedia(mediaStore, input, sessionId, currentMediaInput, currentMediaLimits()),
             } : {}),
             activateTools: (names) => {
                 if (!opts.resolveToolDefinitions) {
@@ -702,7 +703,7 @@ export class AgentRuntime {
                         try {
                             chatSignal.throwIfAborted();
                             const outboundMessages = hasMedia
-                                ? await waitForLLMCompletion(resolveRequestMedia(llmMessages, mediaStore, currentMediaInput(), chatSignal), chatSignal)
+                                ? await waitForLLMCompletion(resolveRequestMedia(llmMessages, mediaStore, currentMediaInput(), chatSignal, currentMediaLimits()), chatSignal)
                                 : llmMessages;
                             chatSignal.throwIfAborted();
                             response = await waitForLLMCompletion(client.chat({

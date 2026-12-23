@@ -11,7 +11,8 @@ import { ChatCompletionStream } from 'openai/lib/ChatCompletionStream';
 import type { Dispatcher } from 'undici';
 import { createProxyDispatcher, getDefaultHttpDispatcher } from '../proxy-dispatcher.js';
 import { repairToolInputJson } from './tool-input-repair.js';
-import type { ILLMClient, LLMChatRequest, LLMChatResponse, LLMToolCall, StreamDelta, ChatDefaults, } from '../types.js';
+import { resolveClientMediaLimits } from './media-limits.js';
+import type { ILLMClient, LLMChatRequest, LLMChatResponse, LLMToolCall, RequestMediaLimits, StreamDelta, ChatDefaults, } from '../types.js';
 export interface UpstreamErrorMetadata {
     upstreamRequestId?: string | null;
     upstreamCompletionId?: string | null;
@@ -172,6 +173,8 @@ export interface OpenAIClientOptions {
     includeUsageCost?: boolean;
     extraHeaders?: Record<string, string>;
     defaults?: ChatDefaults;
+    maxRequestMediaBytes?: number;
+    maxMediaItemBytes?: number;
 }
 type AudioUrlFormat = NonNullable<OpenAIClientOptions['audioUrlFormat']>;
 export interface OpenAITextBlock {
@@ -373,6 +376,7 @@ export class OpenAIClient implements ILLMClient {
     private includeUsageCost: boolean;
     private extraHeaders: Record<string, string>;
     private defaults: ChatDefaults;
+    private readonly mediaLimits: RequestMediaLimits;
     constructor(options: OpenAIClientOptions) {
         this.ownedProxyAgent = options.dispatcher ? undefined : createProxyDispatcher(options.httpProxy);
         this.proxyAgent = options.dispatcher ?? this.ownedProxyAgent ?? getDefaultHttpDispatcher();
@@ -388,6 +392,7 @@ export class OpenAIClient implements ILLMClient {
         this.audioUrlFormat = options.audioUrlFormat ?? 'infer';
         this.baseURL = options.baseURL;
         this.apiKey = options.apiKey;
+        this.mediaLimits = resolveClientMediaLimits('openai', options);
     }
     async chat(request: LLMChatRequest): Promise<LLMChatResponse> {
         const providerMessages = new OpenAIAdapter().fromStorage(request.messages, request.systemPrompt ?? '', this.model);
@@ -906,6 +911,9 @@ export class OpenAIClient implements ILLMClient {
     }
     getModelName(): string {
         return this.model;
+    }
+    getMediaLimits(): RequestMediaLimits {
+        return { ...this.mediaLimits };
     }
     async close(): Promise<void> {
         await this.ownedProxyAgent?.close();
