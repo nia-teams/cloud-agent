@@ -116,5 +116,24 @@ describe('composable fallback', () => {
 
   const noPrimaryLimits = withFallback(client('plain'), { network: [withLimits('net', 64, 20)] });
   expect(noPrimaryLimits.getMediaLimits).toBeUndefined();
+
+  const audioPrimary: ILLMClient = {
+   ...client('audio-primary'),
+   getMediaLimits: () => ({ maxRequestMediaBytes: 46, maxMediaItemBytes: 20, maxRequestAudioDurationSeconds: 1200 }),
+  };
+  const audioBackup: ILLMClient = {
+   ...client('audio-backup'),
+   getMediaLimits: () => ({ maxRequestMediaBytes: 64, maxMediaItemBytes: 20, maxRequestAudioDurationSeconds: 900 }),
+  };
+  expect(withFallback(audioPrimary, { network: [audioBackup, withLimits('no-audio-cap', 64, 20)] }).getMediaLimits?.()).toEqual({
+   maxRequestMediaBytes: 46,
+   maxMediaItemBytes: 20,
+   maxRequestAudioDurationSeconds: 900,
+  });
+  expect(withFallback(withLimits('no-audio-primary', 64, 20), { network: [audioBackup] }).getMediaLimits?.()).toEqual({
+   maxRequestMediaBytes: 64,
+   maxMediaItemBytes: 20,
+   maxRequestAudioDurationSeconds: 900,
+  });
  });
 });

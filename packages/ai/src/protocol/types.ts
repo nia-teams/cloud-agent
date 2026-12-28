@@ -14,12 +14,16 @@ export type MediaInputConfig = Partial<Record<MediaModality, MediaTransport>>;
 export interface RequestMediaLimits {
     maxRequestMediaBytes: number;
     maxMediaItemBytes: number;
+    /** Optional cumulative duration cap (seconds) for inline base64 audio in a single request. */
+    maxRequestAudioDurationSeconds?: number;
 }
 export interface MediaRef {
     type: MediaModality;
     mediaId: string;
     mimeType: string;
     sizeBytes: number;
+    /** Audio duration in seconds (used for cumulative audio duration budgeting). */
+    durationSeconds?: number;
     /** Frame timestamp in seconds (e.g. for OpenAI Responses video_read_call frames). */
     timestampSeconds?: number;
     /** Audio segment start offset in seconds (e.g. for OpenAI Responses video_read_call audio). */

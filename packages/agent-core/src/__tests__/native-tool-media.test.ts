@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ResponsesClient } from '@nia-teams/ai';
 import { AgentRuntime, InMemoryMediaStore, RESPONSES_VIDEO_METADATA_TOOL_NAME, RESPONSES_VIDEO_READ_TOOL_NAME } from '../index.js';
 import type { AgentRuntimeConfig, MediaInputConfig, MediaRef, RequestMediaLimits, StoreMediaInput, Tool, ToolMessage } from '../index.js';
-import { resolveRequestMedia } from '../media.js';
+import { resolveRequestMedia, storeToolMedia } from '../media.js';
 import { MemoryStore, MockLLMClient, userEvent } from './fixtures.js';
 
 const MiB = 1024 * 1024;
@@ -619,6 +619,83 @@ describe('native tool media', () => {
             const acceptedAt25 = await runWithLimits({ maxRequestMediaBytes: 46 * MiB, maxMediaItemBytes: 30 * MiB }, 25 * MiB);
             expect(acceptedAt25.isError).toBe(false);
             expect(acceptedAt25.media).toHaveLength(1);
+        });
+
+        it('persists durationSeconds on MediaRef via storeToolMedia and step-evicts base64 audio by cumulative duration without disturbing images', async () => {
+            const mediaStore = new InMemoryMediaStore();
+            const storedRef = await storeToolMedia(
+                mediaStore,
+                { type: 'audio', mimeType: 'audio/mp4', bytes: Buffer.alloc(1024), durationSeconds: 180.5 },
+                's',
+                () => ({ audio: 'base64' }),
+            );
+            expect(storedRef.durationSeconds).toBe(180.5);
+
+            vi.spyOn(mediaStore, 'getBase64').mockResolvedValue('AAAA');
+            // 5 audio clips x 300s (5 min each, small byte size) = 1500s > 1200s (20 min).
+            // Step = 600s, keepLow = 600s -> dropTarget = 600s -> evicts clips 0 & 1 (600s), keeps clips 2, 3, 4 (900s) and image.
+            const makeClips = (count: number) => [
+                makeToolMsg('img', [{ ...image, mediaId: 'img-0', sizeBytes: 100 * 1024 }]),
+                ...Array.from({ length: count }, (_, idx) =>
+                    makeToolMsg(`a${idx}`, [{ type: 'audio' as const, mimeType: 'audio/mp4', mediaId: `aud-${idx}`, sizeBytes: 100 * 1024, durationSeconds: 300 }]),
+                ),
+            ];
+
+            const out5 = await resolveRequestMedia(
+                makeClips(5),
+                mediaStore,
+                { image: 'base64', audio: 'base64' },
+                new AbortController().signal,
+                { maxRequestMediaBytes: 46 * MiB, maxMediaItemBytes: 20 * MiB, maxRequestAudioDurationSeconds: 1200 },
+            );
+            // Image untouched
+            expect((out5[0] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toHaveLength(1);
+            // Clips 0 and 1 evicted in one half-window batch
+            expect((out5[1] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toBeUndefined();
+            expect((out5[1] as ToolMessage).content).toContain('exceeded 20 min request audio duration budget');
+            expect((out5[2] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toBeUndefined();
+            // Clips 2, 3, 4 kept (900s <= 1200s)
+            expect((out5[3] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toHaveLength(1);
+            expect((out5[4] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toHaveLength(1);
+            expect((out5[5] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toHaveLength(1);
+
+            // Adding a small 120s clip (total 1620s, dropTarget still 600s) keeps the exact same evicted prefix (clips 0 & 1) for prompt-cache stability.
+            const out5PlusSmall = await resolveRequestMedia(
+                [...makeClips(5), makeToolMsg('a5s', [{ type: 'audio', mimeType: 'audio/mp4', mediaId: 'aud-5s', sizeBytes: 50 * 1024, durationSeconds: 120 }])],
+                mediaStore,
+                { image: 'base64', audio: 'base64' },
+                new AbortController().signal,
+                { maxRequestMediaBytes: 46 * MiB, maxMediaItemBytes: 20 * MiB, maxRequestAudioDurationSeconds: 1200 },
+            );
+            expect((out5PlusSmall[1] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toBeUndefined();
+            expect((out5PlusSmall[2] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toBeUndefined();
+            expect((out5PlusSmall[3] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toHaveLength(1);
+            expect((out5PlusSmall[6] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toHaveLength(1);
+
+            // Single over-cap audio is evicted alone without harming other valid audio; undated audio & url audio are unaffected; invalid durations ignored on store.
+            const ignoredInvalid = await storeToolMedia(
+                mediaStore,
+                { type: 'audio', mimeType: 'audio/mp4', bytes: Buffer.alloc(1024), durationSeconds: 0 },
+                's',
+                () => ({ audio: 'base64' }),
+            );
+            expect(ignoredInvalid.durationSeconds).toBeUndefined();
+
+            const mixedOut = await resolveRequestMedia(
+                [
+                    makeToolMsg('huge-aud', [{ type: 'audio', mimeType: 'audio/mp4', mediaId: 'aud-huge', sizeBytes: 100 * 1024, durationSeconds: 1500 }]),
+                    makeToolMsg('undated-aud', [{ type: 'audio', mimeType: 'audio/mp4', mediaId: 'aud-undated', sizeBytes: 100 * 1024 }]),
+                    makeToolMsg('ok-aud', [{ type: 'audio', mimeType: 'audio/mp4', mediaId: 'aud-ok', sizeBytes: 100 * 1024, durationSeconds: 600 }]),
+                ],
+                mediaStore,
+                { audio: 'base64' },
+                new AbortController().signal,
+                { maxRequestMediaBytes: 46 * MiB, maxMediaItemBytes: 20 * MiB, maxRequestAudioDurationSeconds: 1200 },
+            );
+            expect((mixedOut[0] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toBeUndefined();
+            expect((mixedOut[0] as ToolMessage).content).toContain('exceeded 20 min request audio duration budget');
+            expect((mixedOut[1] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toHaveLength(1);
+            expect((mixedOut[2] as ToolMessage & { resolvedMedia?: unknown[] }).resolvedMedia).toHaveLength(1);
         });
     });
 });

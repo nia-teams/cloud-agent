@@ -30,9 +30,13 @@ function wrap(primary: ILLMClient, chat: ILLMClient['chat'], targets: readonly F
             for (const target of staticTargets) {
                 const targetLimits = target.getMediaLimits?.();
                 if (targetLimits) {
+                    const maxRequestAudioDurationSeconds = limits.maxRequestAudioDurationSeconds !== undefined && targetLimits.maxRequestAudioDurationSeconds !== undefined
+                        ? Math.min(limits.maxRequestAudioDurationSeconds, targetLimits.maxRequestAudioDurationSeconds)
+                        : (limits.maxRequestAudioDurationSeconds ?? targetLimits.maxRequestAudioDurationSeconds);
                     limits = {
                         maxRequestMediaBytes: Math.min(limits.maxRequestMediaBytes, targetLimits.maxRequestMediaBytes),
                         maxMediaItemBytes: Math.min(limits.maxMediaItemBytes, targetLimits.maxMediaItemBytes),
+                        ...(maxRequestAudioDurationSeconds !== undefined ? { maxRequestAudioDurationSeconds } : {}),
                     };
                 }
             }

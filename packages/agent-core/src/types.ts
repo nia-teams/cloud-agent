@@ -28,6 +28,7 @@ export interface StoreMediaInput {
     type: MediaModality;
     mimeType: string;
     sizeBytes?: number;
+    durationSeconds?: number;
     timestampSeconds?: number;
     startSeconds?: number;
 }

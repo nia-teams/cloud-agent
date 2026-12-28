@@ -202,6 +202,7 @@ export interface ResponsesClientOptions {
     defaults?: ChatDefaults;
     maxRequestMediaBytes?: number;
     maxMediaItemBytes?: number;
+    maxRequestAudioDurationSeconds?: number;
 }
 const VALID_CONFIGURATION_UPDATE_EFFORTS = Object.freeze([
     'none',

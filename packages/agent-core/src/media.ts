@@ -22,11 +22,64 @@ function normalizePositiveLimit(value: number | undefined, fallback: number): nu
     return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
+function normalizePositiveFinite(value: number | undefined): number | undefined {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 function resolveEffectiveMediaLimits(limits?: Partial<RequestMediaLimits>): RequestMediaLimits {
+    const maxRequestAudioDurationSeconds = normalizePositiveFinite(limits?.maxRequestAudioDurationSeconds);
     return {
         maxRequestMediaBytes: normalizePositiveLimit(limits?.maxRequestMediaBytes, DEFAULT_MAX_REQUEST_MEDIA_BYTES),
         maxMediaItemBytes: normalizePositiveLimit(limits?.maxMediaItemBytes, DEFAULT_MAX_MEDIA_ITEM_BYTES),
+        ...(maxRequestAudioDurationSeconds !== undefined ? { maxRequestAudioDurationSeconds } : {}),
     };
+}
+
+function formatDurationSeconds(seconds: number): string {
+    if (seconds % 60 === 0) {
+        return `${seconds / 60} min`;
+    }
+    const rounded = Number(seconds.toFixed(1));
+    return rounded > 0 ? `${rounded}s` : `${seconds}s`;
+}
+
+function selectStepBatchEvictions(
+    items: ReadonlyArray<{ key: string; cost: number }>,
+    maxBudget: number,
+): Set<string> {
+    const evicted = new Set<string>();
+    const kept: Array<{ key: string; cost: number }> = [];
+    let totalCost = 0;
+    for (const item of items) {
+        if (item.cost > maxBudget) {
+            evicted.add(item.key);
+            continue;
+        }
+        totalCost += item.cost;
+        kept.push(item);
+    }
+    if (totalCost > maxBudget) {
+        const step = maxBudget >= 1 ? Math.max(1, Math.floor(maxBudget / 2)) : maxBudget / 2;
+        const keepLow = Math.max(maxBudget >= 1 ? 1 : maxBudget / 2, maxBudget - step);
+        const dropTarget = Math.floor((totalCost - keepLow) / step) * step;
+        let evictedCount = 0;
+        let evictedSum = 0;
+        let remainingSum = totalCost;
+        while (evictedCount < kept.length && evictedSum < dropTarget) {
+            const item = kept[evictedCount];
+            evicted.add(item.key);
+            evictedSum += item.cost;
+            remainingSum -= item.cost;
+            evictedCount++;
+        }
+        while (evictedCount < kept.length && remainingSum > maxBudget) {
+            const item = kept[evictedCount];
+            evicted.add(item.key);
+            remainingSum -= item.cost;
+            evictedCount++;
+        }
+    }
+    return evicted;
 }
 
 function formatBudgetBytes(bytes: number): string {
@@ -93,6 +146,7 @@ export async function storeToolMedia(
         mediaId,
         mimeType,
         sizeBytes,
+        ...(typeof input.durationSeconds === 'number' && Number.isFinite(input.durationSeconds) && input.durationSeconds > 0 ? { durationSeconds: input.durationSeconds } : {}),
         ...(typeof input.timestampSeconds === 'number' && Number.isFinite(input.timestampSeconds) ? { timestampSeconds: input.timestampSeconds } : {}),
         ...(typeof input.startSeconds === 'number' && Number.isFinite(input.startSeconds) ? { startSeconds: input.startSeconds } : {}),
     };
@@ -110,15 +164,18 @@ export async function resolveRequestMedia(
     limits?: Partial<RequestMediaLimits>,
 ): Promise<OutboundAgentMessage[]> {
     const outbound: OutboundAgentMessage[] = [...messages];
-    const { maxRequestMediaBytes: maxBytes } = resolveEffectiveMediaLimits(limits);
+    const { maxRequestMediaBytes: maxBytes, maxRequestAudioDurationSeconds: maxAudioDuration } = resolveEffectiveMediaLimits(limits);
     const overBudget = `exceeded ${formatBudgetBytes(maxBytes)} request media budget`;
+    const overAudioDurationBudget = maxAudioDuration !== undefined
+        ? `exceeded ${formatDurationSeconds(maxAudioDuration)} request audio duration budget`
+        : overBudget;
 
     // Deterministic forward step-batch eviction for base64 media:
     // keeps the evicted prefix byte-for-byte stable across turns within each step window.
-    const evicted = new Set<string>();
+    let evictedByBytes = new Set<string>();
+    let evictedByAudioDuration = new Set<string>();
     if (store) {
-        const base64Items: Array<{ key: string; sizeBytes: number }> = [];
-        let totalBytes = 0;
+        const base64Items: Array<{ key: string; cost: number }> = [];
         for (let i = 0; i < messages.length; i++) {
             const message = messages[i];
             if (!hasMediaRefs(message))
@@ -128,34 +185,30 @@ export async function resolveRequestMedia(
                 if (mediaInput?.[ref.type] !== 'base64')
                     continue;
                 const itemBytes = Number.isFinite(ref.sizeBytes) && ref.sizeBytes > 0 ? ref.sizeBytes : 0;
-                if (itemBytes > maxBytes) {
-                    evicted.add(`${i}:${j}`);
-                    continue;
-                }
-                totalBytes += itemBytes;
-                base64Items.push({ key: `${i}:${j}`, sizeBytes: itemBytes });
+                base64Items.push({ key: `${i}:${j}`, cost: itemBytes });
             }
         }
-        if (totalBytes > maxBytes) {
-            const stepBytes = Math.max(1, Math.floor(maxBytes / 2));
-            const keepLow = Math.max(1, maxBytes - stepBytes);
-            const dropTarget = Math.floor((totalBytes - keepLow) / stepBytes) * stepBytes;
-            let evictedCount = 0;
-            let evictedSum = 0;
-            let remainingSum = totalBytes;
-            while (evictedCount < base64Items.length && evictedSum < dropTarget) {
-                const item = base64Items[evictedCount];
-                evicted.add(item.key);
-                evictedSum += item.sizeBytes;
-                remainingSum -= item.sizeBytes;
-                evictedCount++;
+        evictedByBytes = selectStepBatchEvictions(base64Items, maxBytes);
+
+        if (maxAudioDuration !== undefined) {
+            const audioDurationItems: Array<{ key: string; cost: number }> = [];
+            for (let i = 0; i < messages.length; i++) {
+                const message = messages[i];
+                if (!hasMediaRefs(message))
+                    continue;
+                for (let j = 0; j < message.media.length; j++) {
+                    const key = `${i}:${j}`;
+                    if (evictedByBytes.has(key))
+                        continue;
+                    const ref = message.media[j];
+                    if (ref.type !== 'audio' || mediaInput?.audio !== 'base64')
+                        continue;
+                    if (typeof ref.durationSeconds === 'number' && Number.isFinite(ref.durationSeconds) && ref.durationSeconds > 0) {
+                        audioDurationItems.push({ key, cost: ref.durationSeconds });
+                    }
+                }
             }
-            while (evictedCount < base64Items.length && remainingSum > maxBytes) {
-                const item = base64Items[evictedCount];
-                evicted.add(item.key);
-                remainingSum -= item.sizeBytes;
-                evictedCount++;
-            }
+            evictedByAudioDuration = selectStepBatchEvictions(audioDurationItems, maxAudioDuration);
         }
     }
 
@@ -201,8 +254,12 @@ export async function resolveRequestMedia(
                     unavailable = `${type} public URL is missing or expired`;
                 }
                 else if (transport === 'base64') {
-                    if (evicted.has(`${i}:${j}`) || sizeBytes > remaining) {
+                    const key = `${i}:${j}`;
+                    if (evictedByBytes.has(key) || sizeBytes > remaining) {
                         unavailable = overBudget;
+                    }
+                    else if (evictedByAudioDuration.has(key)) {
+                        unavailable = overAudioDurationBudget;
                     }
                     else {
                         const base64 = await store.getBase64(mediaId);
