@@ -1251,4 +1251,93 @@ describe('host/consumer', () => {
             await turnDone;
         });
     });
+    describe('trigger lock jitter', () => {
+        it('defaults triggerLockJitterMs to 20', () => {
+            expect(INTERNAL_TIMINGS.triggerLockJitterMs).toBe(20);
+        });
+        it('delays new-turn acquisition by jitterMs while waking active sessions immediately', async () => {
+            vi.useFakeTimers();
+            const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+            try {
+                let releaseTurn!: () => void;
+                const turnBlocker = new Promise<void>((r) => { releaseTurn = r; });
+                let inputWoken = false;
+                let enteredRun = false;
+                const consumer = makeConsumer(async () => ({
+                    mode: 'external',
+                    run: async (ctx) => {
+                        enteredRun = true;
+                        ctx.onInputAvailable(() => { inputWoken = true; });
+                        await turnBlocker;
+                    },
+                }));
+                await enqueueInput(store, { sessionId: sid, content: 'hello', userId: 'u' });
+                const firstTurn = consumer.processSession(sid, { jitterMs: 20 });
+                await vi.advanceTimersByTimeAsync(9);
+                expect(enteredRun).toBe(false);
+                await vi.advanceTimersByTimeAsync(1);
+                expect(enteredRun).toBe(true);
+
+                // Active session wake-up must bypass jitter immediately.
+                await consumer.processSession(sid, { jitterMs: 20 });
+                expect(inputWoken).toBe(true);
+
+                releaseTurn();
+                await firstTurn;
+            }
+            finally {
+                randomSpy.mockRestore();
+                vi.useRealTimers();
+            }
+        });
+        it('aborts acquisition if draining starts during jitter wait', async () => {
+            vi.useFakeTimers();
+            const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+            try {
+                const resolveConfig = vi.fn();
+                const consumer = makeConsumer(resolveConfig);
+                await enqueueInput(store, { sessionId: sid, content: 'hello', userId: 'u' });
+                const pending = consumer.processSession(sid, { jitterMs: 20 });
+                await vi.advanceTimersByTimeAsync(5);
+                consumer.startDraining();
+                await vi.advanceTimersByTimeAsync(10);
+                await pending;
+                expect(resolveConfig).not.toHaveBeenCalled();
+                expect(store.inspect(COL_SESSIONS, sid)).not.toHaveProperty('activeRun');
+            }
+            finally {
+                randomSpy.mockRestore();
+                vi.useRealTimers();
+            }
+        });
+        it('forwards to active-in-flight wake-up if another trigger activates the session during jitter wait', async () => {
+            vi.useFakeTimers();
+            const randomSpy = vi.spyOn(Math, 'random')
+                .mockReturnValueOnce(0.8) // 16ms for trigger 1
+                .mockReturnValueOnce(0.1); // 2ms for trigger 2
+            try {
+                let releaseTurn!: () => void;
+                const turnBlocker = new Promise<void>((r) => { releaseTurn = r; });
+                let wakeCount = 0;
+                const consumer = makeConsumer(async () => ({
+                    mode: 'external',
+                    run: async (ctx) => {
+                        ctx.onInputAvailable(() => { wakeCount += 1; });
+                        await turnBlocker;
+                    },
+                }));
+                await enqueueInput(store, { sessionId: sid, content: 'hello', userId: 'u' });
+                const slowTrigger = consumer.processSession(sid, { jitterMs: 20 });
+                const fastTrigger = consumer.processSession(sid, { jitterMs: 20 });
+                await vi.advanceTimersByTimeAsync(20);
+                expect(wakeCount).toBe(1);
+                releaseTurn();
+                await Promise.all([slowTrigger, fastTrigger]);
+            }
+            finally {
+                randomSpy.mockRestore();
+                vi.useRealTimers();
+            }
+        });
+    });
 });

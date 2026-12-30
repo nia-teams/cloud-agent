@@ -262,6 +262,7 @@ describe('host external turns', () => {
         }, { onTurnReleased: () => released.resolve() });
         const host = await startHost(config);
         await host.trigger(sid);
+        await vi.advanceTimersByTimeAsync(INTERNAL_TIMINGS.triggerLockJitterMs);
         const ctx = await ready.promise;
         ctx.heartbeat();
         const stopping = host.stop();

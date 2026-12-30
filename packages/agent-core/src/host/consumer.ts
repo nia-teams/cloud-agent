@@ -19,6 +19,7 @@ export interface Consumer {
         sessionFilter?: Record<string, unknown>;
         wakeRequestId?: string;
         force?: boolean;
+        jitterMs?: number;
     }): Promise<void>;
     requestPostReleaseWakeUp(sessionId: string): boolean;
     startDraining(): void;
@@ -478,25 +479,47 @@ export function createConsumer(opts: ConsumerOpts): Consumer {
             logger.warn({ err, sessionId, turnId: oldRun.turnId }, 'host.process · onTurnReleased failed after settled retirement');
         }
     }
+    function notifyActiveSession(sessionId: string, opts: {
+        sessionFilter?: Record<string, unknown>;
+        wakeRequestId?: string;
+        force?: boolean;
+    }): void {
+        if (!draining) {
+            if (opts.wakeRequestId)
+                postReleaseWakeUps.add(sessionId);
+            else if (opts.force)
+                postReleaseTriggers.set(sessionId, opts.sessionFilter);
+            notifyInputAvailable(sessionId);
+        }
+        logger.info({ consumerId, sessionId, reason: 'active-in-flight' }, 'host.process · silent return');
+    }
     async function processSession(sessionId: string, opts: {
         sessionFilter?: Record<string, unknown>;
         wakeRequestId?: string;
         force?: boolean;
+        jitterMs?: number;
     } = {}): Promise<void> {
         if (active.has(sessionId)) {
-            if (!draining) {
-                if (opts.wakeRequestId)
-                    postReleaseWakeUps.add(sessionId);
-                else if (opts.force)
-                    postReleaseTriggers.set(sessionId, opts.sessionFilter);
-                notifyInputAvailable(sessionId);
-            }
-            logger.info({ consumerId, sessionId, reason: 'active-in-flight' }, 'host.process · silent return');
+            notifyActiveSession(sessionId, opts);
             return;
         }
         if (draining) {
             logger.info({ consumerId, sessionId, reason: 'draining' }, 'host.process · silent return');
             return;
+        }
+        if (opts.jitterMs && opts.jitterMs > 0) {
+            const delayMs = Math.floor(Math.random() * (opts.jitterMs + 1));
+            if (delayMs > 0) {
+                await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+                if (active.has(sessionId)) {
+                    notifyActiveSession(sessionId, opts);
+                    return;
+                }
+                if (draining) {
+                    logger.info({ consumerId, sessionId, reason: 'draining' }, 'host.process · silent return');
+                    return;
+                }
+            }
         }
         if (!opts.force && !(await shouldRunTurn(docStore, sessionId))) {
             await retireSettledWakeRequest(sessionId, opts);

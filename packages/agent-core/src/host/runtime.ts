@@ -178,7 +178,10 @@ export function createAgentHost(config: AgentHostConfig): AgentHost {
                     opts = { sessionFilter, force: true };
                 }
             }
-            void consumer.processSession(sessionId, opts).catch((err) => {
+            void consumer.processSession(sessionId, {
+                ...opts,
+                jitterMs: timings.triggerLockJitterMs,
+            }).catch((err) => {
                 logger.warn({ err, sessionId }, 'host.trigger · processSession failed');
             });
         });

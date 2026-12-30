@@ -128,6 +128,7 @@ export interface InternalTimings {
     lockTtlMs: number;
     lockRenewMs: number;
     scanIntervalMs: number;
+    triggerLockJitterMs: number;
     drainTimeoutMs: number;
     maxLoopIterations: number;
     llmCallTimeoutMs: number;
@@ -141,6 +142,7 @@ export const INTERNAL_TIMINGS: InternalTimings = {
     lockTtlMs: 60000,
     lockRenewMs: 20000,
     scanIntervalMs: 60000,
+    triggerLockJitterMs: 20,
     drainTimeoutMs: 290000,
     maxLoopIterations: 200,
     llmCallTimeoutMs: 20 * 60000,

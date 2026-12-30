@@ -511,3 +511,45 @@ describe('host/runtime · built-in turn media', () => {
         }
     });
 });
+describe('host/runtime · trigger lock jitter across multiple hosts', () => {
+    it('lets a later-subscribed host win the turn lock when it draws a smaller jitter delay', async () => {
+        const docStore = createMemoryDocStore();
+        const pubSub = createMemoryPubSub();
+        const winners: string[] = [];
+        const makeHost = (label: string) => createAgentHost({
+            docStore,
+            pubSub,
+            logger: createMockLogger(),
+            resolveAgentConfig: async () => {
+                winners.push(label);
+                return {
+                    client: new MockLLMClient([{ content: 'pong' }]),
+                    systemPrompt: '',
+                    tools: [],
+                };
+            },
+        });
+        const host1 = makeHost('host-1');
+        const host2 = makeHost('host-2');
+        await host1.start();
+        await host2.start();
+        // host1 subscribed first; give it 20ms jitter and host2 0ms jitter.
+        const randomSpy = vi.spyOn(Math, 'random')
+            .mockReturnValueOnce(0.99)
+            .mockReturnValueOnce(0);
+        try {
+            await host1.injectMessage({
+                sessionId: 'sess-jitter-race',
+                content: 'ping',
+                userId: 'u1',
+                userName: 'User',
+            });
+            await vi.waitFor(() => expect(winners).toHaveLength(1));
+            expect(winners).toEqual(['host-2']);
+        }
+        finally {
+            randomSpy.mockRestore();
+            await Promise.all([host1.stop(), host2.stop()]);
+        }
+    });
+});
